@@ -897,21 +897,24 @@ EOF
 	rm -rf "${workdir}"
 }
 
-# gcr.io selectors resolve through the gcr.io registry API and keep their tag
-# (decision D2), so the lock reads `name:tag@sha256:...`.
-test_update_gcr_digest() {
+# Every registry yields the same lock format, `name:tag@sha256:...`: the tag
+# stays in the lock so Renovate's lockfile.cfg digest rule can match it, and an
+# untagged selector is locked as `:latest`. Each selector form below takes its
+# own branch in resolve_image (scripts/update.sh).
+test_update_lock_formats() {
 	workdir=$(mktemp -d)
 	root_dir=$(pwd)
 	digest="sha256:$(printf 'a%.0s' $(seq 1 64))"
 
 	mkdir -p "${workdir}/bin"
-	# Fake registry: log every request, answer token and manifest lookups.
+	# Fake registries: log every request, hand out a token from each token
+	# endpoint, and answer every manifest lookup with the same digest.
 	cat >"${workdir}/bin/curl" <<EOF
 #!/bin/sh
 printf '%s\n' "\$*" >>curl.log
 case "\$*" in
-*gcr.io/v2/token*) printf '{"token":"fake-token"}\n' ;;
-*gcr.io/v2/distroless/static-debian13/manifests/nonroot*) printf 'HTTP/2 200\r\ndocker-content-digest: ${digest}\r\n' ;;
+*gcr.io/v2/token* | *ghcr.io/token* | *auth.docker.io/token*) printf '{"token":"fake-token"}\n' ;;
+*/v2/*/manifests/*) printf 'HTTP/2 200\r\ndocker-content-digest: ${digest}\r\n' ;;
 *) printf 'unexpected curl call: %s\n' "\$*" >&2; exit 1 ;;
 esac
 EOF
@@ -923,20 +926,100 @@ EOF
 		tar -C "${root_dir}" -cf fixture.tar -T files.txt
 		tar -xf fixture.tar
 		rm fixture.tar files.txt
-		# Every other selector is already digest-pinned, so only gcr.io is looked up.
+		# The remaining selectors stay digest-pinned, so they need no lookup.
 		pin_selectors_to_locks <config/project.cfg |
-			sed -e "s#^DEV_DISTROLESS_STATIC_IMAGE=.*#DEV_DISTROLESS_STATIC_IMAGE='gcr.io/distroless/static-debian13:nonroot'#" >config/project.cfg.test
+			sed \
+				-e "s#^DEV_DISTROLESS_STATIC_IMAGE=.*#DEV_DISTROLESS_STATIC_IMAGE='gcr.io/distroless/static-debian13:nonroot'#" \
+				-e "s#^DEV_K8S_KUBECTL_IMAGE=.*#DEV_K8S_KUBECTL_IMAGE='gcr.io/example/kubectl'#" \
+				-e "s#^DEV_SCAN_ZIZMOR_IMAGE=.*#DEV_SCAN_ZIZMOR_IMAGE='ghcr.io/zizmorcore/zizmor:1.24.1'#" \
+				-e "s#^DEV_SCAN_BETTERLEAKS_IMAGE=.*#DEV_SCAN_BETTERLEAKS_IMAGE='ghcr.io/betterleaks/betterleaks'#" \
+				-e "s#^DEV_SCAN_ACTIONLINT_IMAGE=.*#DEV_SCAN_ACTIONLINT_IMAGE='rhysd/actionlint:1.7.12'#" \
+				-e "s#^DEV_K8S_HELM_IMAGE=.*#DEV_K8S_HELM_IMAGE='alpine/helm'#" \
+				-e "s#^DEV_GO_IMAGE=.*#DEV_GO_IMAGE='golang:1.26.9-trixie'#" \
+				-e "s#^DEV_BASE_IMAGE=.*#DEV_BASE_IMAGE='debian'#" >config/project.cfg.test
 		: >curl.log
 		PATH="${workdir}/bin:${PATH}" sh ./scripts/update.sh config/project.cfg.test >/dev/null
-		grep -qx "DEV_DISTROLESS_STATIC_IMAGE_LOCK='gcr.io/distroless/static-debian13:nonroot@${digest}'" config/lockfile.cfg || fail 'update should lock a gcr.io selector to name:tag@digest'
-		grep -q 'gcr.io/v2/distroless/static-debian13/manifests/nonroot' curl.log || fail 'update should query the gcr.io manifest for the selector'
 
-		# A blank selector skips the lookup, like the optional k8s images.
-		sed -e "s#^DEV_DISTROLESS_STATIC_IMAGE=.*#DEV_DISTROLESS_STATIC_IMAGE=''#" config/project.cfg.test >config/project.cfg.blank
+		# lock name | expected lock | manifest URL the lookup must use
+		while IFS='|' read -r lock_name expected manifest_url; do
+			grep -qx "${lock_name}='${expected}@${digest}'" config/lockfile.cfg ||
+				fail "update should lock ${lock_name} as ${expected}@digest, got: $(grep "^${lock_name}=" config/lockfile.cfg)"
+			grep -Fq "${manifest_url}" curl.log || fail "update should query ${manifest_url} for ${lock_name}"
+		done <<'LOCKS'
+DEV_DISTROLESS_STATIC_IMAGE_LOCK|gcr.io/distroless/static-debian13:nonroot|https://gcr.io/v2/distroless/static-debian13/manifests/nonroot
+DEV_K8S_KUBECTL_IMAGE_LOCK|gcr.io/example/kubectl:latest|https://gcr.io/v2/example/kubectl/manifests/latest
+DEV_SCAN_ZIZMOR_IMAGE_LOCK|ghcr.io/zizmorcore/zizmor:1.24.1|https://ghcr.io/v2/zizmorcore/zizmor/manifests/1.24.1
+DEV_SCAN_BETTERLEAKS_IMAGE_LOCK|ghcr.io/betterleaks/betterleaks:latest|https://ghcr.io/v2/betterleaks/betterleaks/manifests/latest
+DEV_SCAN_ACTIONLINT_IMAGE_LOCK|rhysd/actionlint:1.7.12|https://registry-1.docker.io/v2/rhysd/actionlint/manifests/1.7.12
+DEV_K8S_HELM_IMAGE_LOCK|alpine/helm:latest|https://registry-1.docker.io/v2/alpine/helm/manifests/latest
+DEV_GO_IMAGE_LOCK|golang:1.26.9-trixie|https://registry-1.docker.io/v2/library/golang/manifests/1.26.9-trixie
+DEV_BASE_IMAGE_LOCK|debian:latest|https://registry-1.docker.io/v2/library/debian/manifests/latest
+LOCKS
+
+		# A blank optional selector skips the lookup, like the optional k8s images.
+		pin_selectors_to_locks <config/project.cfg |
+			sed -e "s#^DEV_DISTROLESS_STATIC_IMAGE=.*#DEV_DISTROLESS_STATIC_IMAGE=''#" >config/project.cfg.blank
 		: >curl.log
 		PATH="${workdir}/bin:${PATH}" sh ./scripts/update.sh config/project.cfg.blank >/dev/null
 		grep -qx "DEV_DISTROLESS_STATIC_IMAGE_LOCK=''" config/lockfile.cfg || fail 'update should keep an empty distroless lock for a blank selector'
 		[ ! -s curl.log ] || fail 'update should not call the registry for a blank distroless selector'
+	)
+	rm -rf "${workdir}"
+}
+
+# make scan checks every image lock in config/lockfile.cfg, not only the ones a
+# scan step happens to run, so an unpinned lock for a tool such as Renovate or
+# Terraform cannot slip through. A blank lock is an opted-out optional image.
+test_image_locks_pinned() {
+	digest="sha256:$(printf 'b%.0s' $(seq 1 64))"
+	lockfile=${TMPDIR}/image-locks.cfg
+
+	printf '%s\n' \
+		"DEV_PACKAGE_SNAPSHOT_LOCK='20261026T000000Z'" \
+		"DEV_BASE_IMAGE_LOCK='debian:trixie-slim@${digest}'" \
+		"DEV_K8S_HELM_IMAGE_LOCK=''" >"${lockfile}"
+	check_image_locks_pinned "${lockfile}" 2>${TMPDIR}/image-locks.txt || fail 'pinned and blank image locks should pass'
+
+	printf '%s\n' \
+		"DEV_BASE_IMAGE_LOCK='debian:trixie-slim@${digest}'" \
+		"DEV_RENOVATE_IMAGE_LOCK='renovate/renovate:43.195.4'" \
+		"DEV_TERRAFORM_IMAGE_LOCK='hashicorp/terraform@sha256:short'" >"${lockfile}"
+	if check_image_locks_pinned "${lockfile}" 2>${TMPDIR}/image-locks.txt; then
+		fail 'an unpinned image lock should fail the lock check'
+	fi
+	# Every offender is reported in one run, not just the first.
+	grep -Fq 'DEV_RENOVATE_IMAGE_LOCK must be pinned by digest' ${TMPDIR}/image-locks.txt || fail 'the lock check should name a tag-only lock'
+	grep -Fq 'DEV_TERRAFORM_IMAGE_LOCK must be pinned by digest' ${TMPDIR}/image-locks.txt || fail 'the lock check should name a malformed digest'
+	! grep -Fq 'DEV_BASE_IMAGE_LOCK' ${TMPDIR}/image-locks.txt || fail 'the lock check should not name a pinned lock'
+
+	if check_image_locks_pinned "${TMPDIR}/missing-locks.cfg" 2>${TMPDIR}/image-locks.txt; then
+		fail 'a missing lock file should fail the lock check'
+	fi
+
+	# make scan runs the check before any build or container scan.
+	workdir=$(mktemp -d)
+	root_dir=$(pwd)
+	(
+		cd "${workdir}"
+		(cd "${root_dir}" && sh scripts/template.sh files) >files.txt
+		tar -C "${root_dir}" -cf fixture.tar -T files.txt
+		tar -xf fixture.tar
+		rm fixture.tar files.txt
+		mkdir -p fake-bin
+		cat >fake-bin/docker <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>docker.log
+exit 0
+EOF
+		chmod +x fake-bin/docker
+		sed -e "s#^DEV_RENOVATE_IMAGE_LOCK=.*#DEV_RENOVATE_IMAGE_LOCK='renovate/renovate:43.195.4'#" config/lockfile.cfg >config/lockfile.cfg.new
+		mv config/lockfile.cfg.new config/lockfile.cfg
+		: >docker.log
+		if PATH="${workdir}/fake-bin:${PATH}" sh ./scripts/scan.sh config/project.cfg >scan.txt 2>&1; then
+			fail 'scan should reject an unpinned image lock'
+		fi
+		grep -Fq 'DEV_RENOVATE_IMAGE_LOCK must be pinned by digest' scan.txt || fail 'scan should name the unpinned image lock'
+		[ ! -s docker.log ] || fail 'scan should reject an unpinned image lock before calling docker'
 	)
 	rm -rf "${workdir}"
 }
@@ -2046,7 +2129,8 @@ template | smoke | _regression)
 		sh scripts/test-release.sh
 		test_optional_k8s_update_compat
 		test_update_package_snapshot_refresh
-		test_update_gcr_digest
+		test_update_lock_formats
+		test_image_locks_pinned
 		test_runtime_image_build
 		test_runtime_image_policy
 		test_dev_image_policy

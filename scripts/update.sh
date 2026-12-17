@@ -101,58 +101,38 @@ gcr_digest() {
 }
 
 # Accept common image formats and return a digest-pinned reference for each one.
+# Every registry gets the same lock format, `name:tag@sha256:...`: the tag stays
+# so Renovate's lockfile.cfg digest rule (.github/renovate.json) can match the
+# lock and refresh its digest, and an untagged selector is locked as `:latest`
+# so the lock records which tag the digest came from. A selector that is
+# already digest-pinned is kept as written.
 resolve_image() {
 	case "$1" in
 	*@sha256:*)
 		digest=$(validate_digest "${1##*@}" "$1") || return 1
-		resolved_image="${1%@*}@${digest}"
+		printf '%s\n' "${1%@*}@${digest}"
+		return 0
 		;;
-	gcr.io/*:*)
-		repo=${1#gcr.io/}
-		tag=${repo##*:}
-		repo=${repo%:*}
-		digest=$(gcr_digest "${repo}" "${tag}") || return 1
-		resolved_image="${1}@${digest}"
-		;;
-	gcr.io/*)
-		repo=${1#gcr.io/}
-		digest=$(gcr_digest "${repo}" latest) || return 1
-		resolved_image="${1}:latest@${digest}"
-		;;
-	ghcr.io/*:*)
-		repo=${1#ghcr.io/}
-		tag=${repo##*:}
-		repo=${repo%:*}
-		digest=$(ghcr_digest "${repo}" "${tag}") || return 1
-		resolved_image="ghcr.io/${repo}@${digest}"
-		;;
-	ghcr.io/*)
-		repo=${1#ghcr.io/}
-		digest=$(ghcr_digest "${repo}" latest) || return 1
-		resolved_image="ghcr.io/${repo}@${digest}"
-		;;
-	*/*:*)
-		tag=${1##*:}
-		repo=${1%:*}
-		digest=$(docker_hub_digest "${repo}" "${tag}") || return 1
-		resolved_image="${1}@${digest}"
-		;;
+	esac
+	# Split off the tag. Only the last path segment can hold one, so a registry
+	# host with a port (`host:5000/name`) is not mistaken for a tag.
+	repo=$1
+	case "${repo##*/}" in
 	*:*)
-		tag=${1##*:}
-		repo=${1%:*}
-		digest=$(docker_hub_digest "library/${repo}" "${tag}") || return 1
-		resolved_image="${1}@${digest}"
+		tag=${repo##*:}
+		repo=${repo%:*}
 		;;
-	*)
-		digest=$(docker_hub_digest "library/${1}" latest) || return 1
-		resolved_image="${1}@${digest}"
-		;;
+	*) tag=latest ;;
 	esac
-	case "${resolved_image}" in
-		*@sha256:*) ;;
-		*) printf 'resolved image has no valid digest: %s\n' "${1}" >&2; return 1 ;;
+	case "${repo}" in
+	gcr.io/*) digest=$(gcr_digest "${repo#gcr.io/}" "${tag}") || return 1 ;;
+	ghcr.io/*) digest=$(ghcr_digest "${repo#ghcr.io/}" "${tag}") || return 1 ;;
+	# Any other `owner/name` is looked up on Docker Hub, as before.
+	*/*) digest=$(docker_hub_digest "${repo}" "${tag}") || return 1 ;;
+	# Docker Hub official images live under `library/`.
+	*) digest=$(docker_hub_digest "library/${repo}" "${tag}") || return 1 ;;
 	esac
-	printf '%s\n' "${resolved_image}"
+	printf '%s:%s@%s\n' "${repo}" "${tag}" "${digest}"
 }
 
 # Resolve a selector that may be blank; a blank selector prints nothing.
