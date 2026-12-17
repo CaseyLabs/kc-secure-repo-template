@@ -22,24 +22,6 @@ esac
 project_image=${PROJECT_IMAGE:-kc-secure-template-dev:local}
 project_dockerfile=${PROJECT_DOCKERFILE:-Dockerfile}
 project_build_target=${PROJECT_BUILD_TARGET:-dev}
-# Opt-in vulnerability scan of a built image (off unless set to true). The target
-# defaults to the distroless runtime stage; the dev image carries toolchains on
-# purpose, so it is not a sensible target.
-scan_image_vulns=${PROJECT_SCAN_IMAGE_VULNS-false}
-# Reject anything but true/false so a typo such as TRUE or 1 cannot silently
-# leave this security check off.
-case "${scan_image_vulns}" in
-true | false) ;;
-*)
-	printf 'PROJECT_SCAN_IMAGE_VULNS must be true or false, not %s\n' "${scan_image_vulns}" >&2
-	exit 1
-	;;
-esac
-scan_image_target=${PROJECT_SCAN_IMAGE_TARGET:-runtime}
-# A per-project tag keeps two checkouts on one Docker host from scanning each
-# other's image; cleanup removes it again.
-scan_image_tag="${PROJECT_NAME:-kc-secure-template}-vuln-scan:local"
-scan_image_built=false
 
 # Match the container runtime user to the host user for bind-mounted files.
 docker_uid=${DOCKER_UID:-$(id -u)}
@@ -52,21 +34,13 @@ mkdir -p "${docker_home_source}" "${docker_tmpdir}"
 k8s_stage_dir=''
 k8s_metadata_file=''
 k8s_log=''
-scan_image_tar=''
 
 cleanup() {
 	# Ignore repeat signals so a second Ctrl-C cannot cut cleanup short.
 	trap '' HUP INT TERM
-	# The saved image tarball can be large; remove it whether the scan passed or failed.
-	[ -z "${scan_image_tar}" ] || rm -f "${scan_image_tar}"
-	# Report a failed removal but keep going: the image may never have been built
-	# (a failed build sets scan_image_built first), and under `set -e` an
-	# unguarded failure here would end cleanup early, leaving the k8s temp files
-	# below, and replace the scan's own exit status.
-	if [ "${scan_image_built}" = true ]; then
-		docker image rm "${scan_image_tag}" >/dev/null ||
-			printf 'warning: could not remove scan image %s\n' "${scan_image_tag}" >&2
-	fi
+	# Remove the opt-in image scan's tarball and image (see cleanup_image_scan).
+	# The guard covers a signal that lands before workflow-policy.sh is loaded.
+	! command -v cleanup_image_scan >/dev/null 2>&1 || cleanup_image_scan
 	[ -z "${k8s_log}" ] || rm -f "${k8s_log}"
 	if [ -n "${k8s_stage_dir}" ]; then
 		rm -rf "${k8s_stage_dir}"
@@ -86,6 +60,8 @@ trap 'exit 143' TERM
 . ./scripts/workflow-policy.sh
 . ./scripts/commit-policy.sh
 . ./scripts/agent-policy.sh
+# Opt-in runtime image vulnerability scan settings (see load_image_scan_settings).
+load_image_scan_settings
 require_buildkit "make scan"
 printf '\n==> Check image locks\n'
 # Every image lock must be digest-pinned, including tools no scan step runs.
@@ -243,48 +219,6 @@ printf '\n==> Run GitHub Actions security scan\n'
 # the flags identical between this scan and the regression fixtures.
 run_workflow_security_scan "${zizmor_scan_image}" "$(pwd)"
 
-trivy_scan_image=${DEV_SCAN_TRIVY_IMAGE_LOCK}
-require_pinned_lock DEV_SCAN_TRIVY_IMAGE_LOCK "${trivy_scan_image}" 'run trivy'
-
-# Run the pinned Trivy image with the hardening and output settings every Trivy
-# run shares: non-root user, no capabilities, no privilege escalation, a cache
-# in the Docker home, HIGH/CRITICAL findings only, non-zero exit on a finding,
-# and no version check. Arguments before `--` are extra `docker run` options
-# (network, mounts, working directory); arguments after it are the Trivy
-# subcommand, flags and target. The loop rebuilds "$@" in place, swapping the
-# `--` for the image, so every argument keeps its own quoting (POSIX sh has no
-# arrays). Trivy accepts flags after the target, so the shared flags go last.
-run_trivy() {
-	trivy_args_left=$#
-	trivy_image_added=false
-	while [ "${trivy_args_left}" -gt 0 ]; do
-		trivy_arg=$1
-		shift
-		if [ "${trivy_arg}" = -- ] && [ "${trivy_image_added}" = false ]; then
-			set -- "$@" "${trivy_scan_image}"
-			trivy_image_added=true
-		else
-			set -- "$@" "${trivy_arg}"
-		fi
-		trivy_args_left=$((trivy_args_left - 1))
-	done
-	[ "${trivy_image_added}" = true ] || {
-		printf 'run_trivy needs -- between docker options and Trivy arguments\n' >&2
-		return 1
-	}
-	docker run --rm --user "${docker_uid}:${docker_gid}" \
-		--cap-drop=ALL \
-		--security-opt=no-new-privileges:true \
-		-e HOME="${docker_home}" \
-		-e XDG_CACHE_HOME="${docker_cache_home}" \
-		-e TRIVY_CACHE_DIR="${docker_cache_home}/trivy" \
-		-v "${docker_home_source}:${docker_home}" \
-		"$@" \
-		--severity HIGH,CRITICAL \
-		--exit-code 1 \
-		--skip-version-check
-}
-
 printf '\n==> Run misconfiguration scan\n'
 # Trivy complements the other scanners by checking Dockerfile and Terraform
 # posture issues. It runs offline from the checks bundled in the pinned image
@@ -319,22 +253,7 @@ run_trivy \
 if [ "${scan_image_vulns}" = true ]; then
 	printf '\n==> Run image vulnerability scan\n'
 	# The runtime locks for this target were checked before the first build.
-	scan_image_built=true
-	build_scan_target "${scan_image_target}" "${scan_image_tag}"
-	scan_image_tar=$(mktemp "${docker_tmpdir}/scan-image.XXXXXX")
-	docker save -o "${scan_image_tar}" "${scan_image_tag}"
-	# Unlike the other scanners, Trivy needs network access here to fetch its
-	# vulnerability database. So it gets only the tarball and the reviewed ignore
-	# file, read-only, plus its own cache in the Docker home, not the shared temp
-	# directory.
-	run_trivy \
-		-v "${scan_image_tar}:/scan/image.tar:ro" \
-		-v "$(pwd)/config/.trivyignore:/scan/.trivyignore:ro" \
-		-- \
-		image \
-		--input /scan/image.tar \
-		--ignorefile /scan/.trivyignore \
-		--scanners vuln
+	scan_project_image_vulns "${project_dockerfile}"
 fi
 
 printf '\n==> Run Kubernetes manifest scan\n'

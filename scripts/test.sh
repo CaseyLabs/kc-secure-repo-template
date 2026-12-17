@@ -1348,6 +1348,17 @@ case "$*" in
 	: >dist/template-manifest.txt
 	;;
 esac
+# `docker save -o FILE` creates the file; a Trivy `image` run prints a report
+# and fails when FAKE_TRIVY_IMAGE_FAIL is set, as a finding would make it.
+if [ "$1" = save ]; then
+	: >"$3"
+fi
+case " $* " in
+*' image --input '*)
+	printf '%s\n' 'fake trivy image report'
+	[ -z "${FAKE_TRIVY_IMAGE_FAIL:-}" ] || exit 1
+	;;
+esac
 exit 0
 EOF
 		chmod +x fake-bin/docker
@@ -1362,6 +1373,59 @@ EOF
 		printf '%s\n' "${syft_line}" | grep -Fq -- ':/workspace:ro' || fail 'syft should mount the repository read-only'
 		grype_line=$(grep -F -- "${DEV_SCAN_GRYPE_IMAGE_LOCK}" docker.log) || fail 'dist should run the digest-pinned grype image'
 		printf '%s\n' "${grype_line}" | grep -Fq -- ':/workspace:ro' || fail 'grype should mount the repository read-only'
+
+		# The runtime image vulnerability scan (#93) is off by default: nothing is
+		# saved or scanned, and the release evidence does not mention it.
+		! grep -Fq ' image --input ' docker.log || fail 'dist should not scan an image by default'
+		! grep -Fq 'save ' docker.log || fail 'dist should not save an image by default'
+		[ ! -e dist/image-vuln-report.txt ] || fail 'dist should not write an image report by default'
+		! grep -Fq 'image-vuln-report' dist/SECURITY-ANALYSIS.md dist/SHA256SUMS || fail 'default release evidence should not name the image report'
+		cp dist/SECURITY-ANALYSIS.md default-analysis.md
+		cp dist/SHA256SUMS default-sums.txt
+		# Turning it off explicitly leaves the evidence byte-for-byte unchanged.
+		cp config/project.cfg config/project.cfg.image
+		printf '%s\n' 'PROJECT_SCAN_IMAGE_VULNS=false' >>config/project.cfg.image
+		PATH="${workdir}/fake-bin:${PATH}" sh ./scripts/dist.sh config/project.cfg.image >/dev/null
+		cmp -s default-analysis.md dist/SECURITY-ANALYSIS.md || fail 'PROJECT_SCAN_IMAGE_VULNS=false should not change SECURITY-ANALYSIS.md'
+		cmp -s default-sums.txt dist/SHA256SUMS || fail 'PROJECT_SCAN_IMAGE_VULNS=false should not change SHA256SUMS'
+
+		# On: dist builds the runtime target with the pinned locks, scans it with
+		# the same hardened Trivy run as make scan, and records the result.
+		printf '%s\n' 'PROJECT_SCAN_IMAGE_VULNS=true' >>config/project.cfg.image
+		mkdir -p scan-tmp
+		: >docker.log
+		PATH="${workdir}/fake-bin:${PATH}" DOCKER_TMPDIR="${workdir}/scan-tmp" sh ./scripts/dist.sh config/project.cfg.image >${TMPDIR}/template-dist-image-on.txt || fail 'dist should pass with a clean image scan'
+		grep -F -- '--target runtime' docker.log | grep -Fq -- "RUNTIME_BASE_IMAGE=${DEV_DISTROLESS_STATIC_IMAGE_LOCK}" || fail 'dist should build the runtime target with the pinned distroless lock'
+		trivy_line=$(grep -F -- "${DEV_SCAN_TRIVY_IMAGE_LOCK} image --input " docker.log) || fail 'dist should run the digest-pinned Trivy image scan'
+		printf '%s\n' "${trivy_line}" | grep -Fq -- ':/scan/image.tar:ro' || fail 'the dist image scan should mount only the tarball, read-only'
+		assert_trivy_run_hardened "${trivy_line}" 'the dist image scan'
+		grep -Fqx 'fake trivy image report' dist/image-vuln-report.txt || fail 'dist should keep the Trivy output as dist/image-vuln-report.txt'
+		grep -Fq 'dist/image-vuln-report.txt' dist/SHA256SUMS || fail 'SHA256SUMS should cover the image report'
+		grep -Fq -- '- `dist/image-vuln-report.txt`' dist/SECURITY-ANALYSIS.md || fail 'the image report should be listed as a release asset'
+		grep -Fq -- "- Image vulnerability scan: \`dist/image-vuln-report.txt\`, target \`runtime\`, Trivy \`${DEV_SCAN_TRIVY_IMAGE_LOCK}\`, severity \`HIGH,CRITICAL\`, outcome \`passed\`." dist/SECURITY-ANALYSIS.md || fail 'SECURITY-ANALYSIS.md should record the image scan target, Trivy image, threshold and outcome'
+		grep -Fq 'fake trivy image report' dist/SECURITY-ANALYSIS.md || fail 'SECURITY-ANALYSIS.md should include the image report'
+		grep -Fq 'image rm kc-secure-template-vuln-scan:local' docker.log || fail 'dist should remove the scan image afterwards'
+		[ -z "$(find scan-tmp -name 'scan-image.*')" ] || fail 'dist should delete the image tarball after a passing scan'
+
+		# A finding fails make dist, before any release evidence is written, and
+		# still cleans up the tarball and image.
+		: >docker.log
+		if PATH="${workdir}/fake-bin:${PATH}" DOCKER_TMPDIR="${workdir}/scan-tmp" FAKE_TRIVY_IMAGE_FAIL=1 sh ./scripts/dist.sh config/project.cfg.image >dist.txt 2>&1; then
+			fail 'dist should fail when the image vulnerability scan finds HIGH or CRITICAL issues'
+		fi
+		grep -Fq 'image vulnerability scan failed' dist.txt || fail 'dist should say the image scan failed'
+		[ ! -e dist/SECURITY-ANALYSIS.md ] || fail 'a failed image scan should leave no release evidence'
+		grep -Fq 'image rm kc-secure-template-vuln-scan:local' docker.log || fail 'dist should remove the scan image after a failed scan'
+		[ -z "$(find scan-tmp -name 'scan-image.*')" ] || fail 'dist should delete the image tarball after a failed scan'
+
+		# Unknown toggle values are rejected before any docker call.
+		printf '%s\n' 'PROJECT_SCAN_IMAGE_VULNS=TRUE' >>config/project.cfg.image
+		: >docker.log
+		if PATH="${workdir}/fake-bin:${PATH}" sh ./scripts/dist.sh config/project.cfg.image >dist.txt 2>&1; then
+			fail 'dist should reject a PROJECT_SCAN_IMAGE_VULNS value other than true or false'
+		fi
+		grep -Fq 'PROJECT_SCAN_IMAGE_VULNS must be true or false' dist.txt || fail 'dist should name the invalid toggle'
+		[ ! -s docker.log ] || fail 'dist should reject the toggle before calling docker'
 
 		: >docker.log
 		if DOCKER_BUILDKIT=0 PATH="${workdir}/fake-bin:${PATH}" sh ./scripts/dist.sh config/project.cfg >dist.txt 2>&1; then

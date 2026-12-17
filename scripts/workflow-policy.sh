@@ -82,6 +82,109 @@ build_project_image() {
 		-t "$3" .
 }
 
+# Read the opt-in runtime image vulnerability scan settings that make scan and
+# make dist share. PROJECT_SCAN_IMAGE_VULNS is off unless set to true; anything
+# but true/false exits, so a typo such as TRUE or 1 cannot silently leave this
+# security check off. The target defaults to the distroless runtime stage; the
+# dev image carries toolchains on purpose, so it is not a sensible target. A
+# per-project tag keeps two checkouts on one Docker host from scanning each
+# other's image; cleanup_image_scan removes it again.
+load_image_scan_settings() {
+	scan_image_vulns=${PROJECT_SCAN_IMAGE_VULNS-false}
+	case "${scan_image_vulns}" in
+	true | false) ;;
+	*)
+		printf 'PROJECT_SCAN_IMAGE_VULNS must be true or false, not %s\n' "${scan_image_vulns}" >&2
+		exit 1
+		;;
+	esac
+	scan_image_target=${PROJECT_SCAN_IMAGE_TARGET:-runtime}
+	scan_image_tag="${PROJECT_NAME:-kc-secure-template}-vuln-scan:local"
+	scan_image_built=false
+	scan_image_tar=''
+}
+
+# Run the pinned Trivy image with the hardening and output settings every Trivy
+# run shares: non-root user, no capabilities, no privilege escalation, a cache
+# in the Docker home, HIGH/CRITICAL findings only, non-zero exit on a finding,
+# and no version check. Arguments before `--` are extra `docker run` options
+# (network, mounts, working directory); arguments after it are the Trivy
+# subcommand, flags and target. The loop rebuilds "$@" in place, swapping the
+# `--` for the image, so every argument keeps its own quoting (POSIX sh has no
+# arrays). Trivy accepts flags after the target, so the shared flags go last.
+# Callers set the docker_* user and home variables, as scan.sh and dist.sh do.
+run_trivy() {
+	require_pinned_lock DEV_SCAN_TRIVY_IMAGE_LOCK "${DEV_SCAN_TRIVY_IMAGE_LOCK:-}" 'run trivy'
+	trivy_args_left=$#
+	trivy_image_added=false
+	while [ "${trivy_args_left}" -gt 0 ]; do
+		trivy_arg=$1
+		shift
+		if [ "${trivy_arg}" = -- ] && [ "${trivy_image_added}" = false ]; then
+			set -- "$@" "${DEV_SCAN_TRIVY_IMAGE_LOCK}"
+			trivy_image_added=true
+		else
+			set -- "$@" "${trivy_arg}"
+		fi
+		trivy_args_left=$((trivy_args_left - 1))
+	done
+	[ "${trivy_image_added}" = true ] || {
+		printf 'run_trivy needs -- between docker options and Trivy arguments\n' >&2
+		return 1
+	}
+	docker run --rm --user "${docker_uid}:${docker_gid}" \
+		--cap-drop=ALL \
+		--security-opt=no-new-privileges:true \
+		-e HOME="${docker_home}" \
+		-e XDG_CACHE_HOME="${docker_cache_home}" \
+		-e TRIVY_CACHE_DIR="${docker_cache_home}/trivy" \
+		-v "${docker_home_source}:${docker_home}" \
+		"$@" \
+		--severity HIGH,CRITICAL \
+		--exit-code 1 \
+		--skip-version-check
+}
+
+# Build the scan target from Dockerfile $1, save it to a tarball, and scan it
+# with Trivy for HIGH/CRITICAL vulnerabilities. Only Trivy's report goes to
+# stdout (build and save output go to stderr), so make dist can keep the report
+# as release evidence. Returns non-zero on a build failure or a finding. Each
+# step checks its own status, because callers run this inside `if`, where
+# `set -e` does not apply. Callers check the target's runtime locks first
+# (require_runtime_locks) and run cleanup_image_scan on exit.
+scan_project_image_vulns() {
+	# Set before the build so cleanup also removes a partly built image.
+	scan_image_built=true
+	build_project_image "$1" "${scan_image_target}" "${scan_image_tag}" >&2 || return 1
+	scan_image_tar=$(mktemp "${docker_tmpdir}/scan-image.XXXXXX") || return 1
+	docker save -o "${scan_image_tar}" "${scan_image_tag}" >&2 || return 1
+	# Unlike the other scanners, Trivy needs network access here to fetch its
+	# vulnerability database. So it gets only the tarball and the reviewed ignore
+	# file, read-only, plus its own cache in the Docker home, not the shared temp
+	# directory.
+	run_trivy \
+		-v "${scan_image_tar}:/scan/image.tar:ro" \
+		-v "$(pwd)/config/.trivyignore:/scan/.trivyignore:ro" \
+		-- \
+		image \
+		--input /scan/image.tar \
+		--ignorefile /scan/.trivyignore \
+		--scanners vuln
+}
+
+# Remove the image scan's tarball and image; for EXIT traps. The tarball can be
+# large, so it goes whether the scan passed or failed. A failed image removal
+# is reported but does not fail cleanup: the image may never have been built,
+# and under `set -e` an unguarded failure would end the caller's cleanup early
+# and replace its exit status.
+cleanup_image_scan() {
+	[ -z "${scan_image_tar:-}" ] || rm -f "${scan_image_tar}"
+	if [ "${scan_image_built:-false}" = true ]; then
+		docker image rm "${scan_image_tag}" >/dev/null ||
+			printf 'warning: could not remove scan image %s\n' "${scan_image_tag}" >&2
+	fi
+}
+
 # Exit when the legacy builder is requested, and otherwise force BuildKit.
 # Without BuildKit, `docker build --target dev` still builds every stage above
 # `dev` in the Dockerfile, including the optional runtime stages from their
