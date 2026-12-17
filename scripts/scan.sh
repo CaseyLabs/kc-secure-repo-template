@@ -225,6 +225,13 @@ printf '\n==> Run workflow lint\n'
 # shell quoting and word-splitting bugs in workflows fail the scan. pyflakes is
 # disabled because the workflows contain no Python steps. actionlint only reads
 # the checkout, so it gets no network and a read-only mount.
+# -config-file points at a config written here, so a checked-in
+# .github/actionlint.yaml cannot ignore findings from inside a pull request.
+# It only lists GitHub-hosted runner labels newer than actionlint's built-in
+# list; drop a label once the pinned actionlint image knows it.
+actionlint_config=$(mktemp "${docker_tmpdir}/actionlint.XXXXXX")
+printf '%s\n' 'self-hosted-runner:' '  labels:' '    - ubuntu-26.04' '    - ubuntu-26.04-arm' >"${actionlint_config}"
+actionlint_status=0
 docker run --rm --user "${docker_uid}:${docker_gid}" \
 	--cap-drop=ALL \
 	--security-opt=no-new-privileges:true \
@@ -236,8 +243,11 @@ docker run --rm --user "${docker_uid}:${docker_gid}" \
 	-v "$(pwd):/workspace:ro" \
 	-w /workspace \
 	"${DEV_SCAN_ACTIONLINT_IMAGE_LOCK}" \
+	-config-file "/tmp/${actionlint_config##*/}" \
 	-pyflakes= \
-	.github/workflows/*.yml
+	.github/workflows/*.yml || actionlint_status=$?
+rm -f "${actionlint_config}"
+[ "${actionlint_status}" -eq 0 ] || exit "${actionlint_status}"
 
 zizmor_scan_image=${DEV_SCAN_ZIZMOR_IMAGE_LOCK}
 case "${zizmor_scan_image}" in
