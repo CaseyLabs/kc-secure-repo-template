@@ -97,6 +97,11 @@ required checks pass, with no review needed:
   until a release has been public for a week. Vulnerability fixes skip it and
   merge as soon as their checks pass.
 
+- Auto-merge never publishes a release. `release.yml` runs only when a `v*`
+  tag is pushed or a maintainer starts it from the Actions tab, and Renovate
+  never creates tags, so merged dependency updates wait on `main` until you
+  cut the next release by hand.
+
 Repository settings this relies on:
 
 - Settings → General → Pull Requests → **Allow auto-merge** is on.
