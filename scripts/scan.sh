@@ -180,7 +180,8 @@ fi
 
 # Secret scanning is security-sensitive, so require a digest-pinned scanner image.
 # Derived repositories that have not renamed their lock yet keep scanning with
-# DEV_SCAN_GITLEAKS_IMAGE_LOCK; gitleaks v8.19+ accepts the same git/dir commands.
+# DEV_SCAN_GITLEAKS_IMAGE_LOCK; gitleaks v8.19+ accepts the betterleaks v1
+# git/dir commands.
 # The lock name is kept with the image so a pin error names the variable the
 # user actually set.
 if [ -n "${DEV_SCAN_BETTERLEAKS_IMAGE_LOCK:-}" ] || [ -z "${DEV_SCAN_GITLEAKS_IMAGE_LOCK:-}" ]; then
@@ -198,10 +199,39 @@ case "${secret_scan_image}" in
 	;;
 esac
 
+# Betterleaks v2 renamed the non-Git scan from `dir` to `fs` and turned `-v` into
+# --validate. gitleaks and betterleaks v1 keep the old command line. ghcr.io
+# locks carry no tag, so read the major version from the reviewed selector.
+secret_scan_cli=v2
+if [ "${secret_scan_lock_name}" = DEV_SCAN_GITLEAKS_IMAGE_LOCK ]; then
+	secret_scan_cli=v1
+else
+	case "${DEV_SCAN_BETTERLEAKS_IMAGE:-}" in
+	*:v1.* | *:1.*) secret_scan_cli=v1 ;;
+	esac
+fi
+
 printf '\n==> Run secret scan\n'
 # Prefer Git-aware scanning so removed-but-still-reachable secrets in history are
-# caught; fall back to a plain directory scan when Git metadata is unavailable.
-secret_scan_mode=dir
+# caught; fall back to a plain filesystem scan when Git metadata is unavailable.
+set -- --no-banner --redact --exit-code 1
+if [ "${secret_scan_cli}" = v2 ]; then
+	# v2 never loads .betterleaks.toml or .gitleaks.toml from the scanned tree, so
+	# a checked-in config would quietly stop applying its custom rules. Fail
+	# closed rather than scan with fewer rules than the repository expects.
+	for secret_scan_config in .betterleaks.toml .gitleaks.toml; do
+		if [ -e "${secret_scan_config}" ]; then
+			printf '%s is ignored by betterleaks v2; port its rules into a reviewed config and pass it with --config in scripts/scan.sh, or remove it\n' "${secret_scan_config}" >&2
+			exit 1
+		fi
+	done
+	secret_scan_mode=fs
+	# Detection only. v2 also reads BETTERLEAKS_VALIDATE/BETTERLEAKS_ANALYZE, so
+	# say it explicitly; the container has no network either way.
+	set -- "$@" --validate=false --analyze=false
+else
+	secret_scan_mode=dir
+fi
 [ -d .git ] && secret_scan_mode=git
 # The scanner only reads the checkout and never validates findings against live
 # APIs (no --validation), so it runs with no network and a read-only mount: a
@@ -217,7 +247,7 @@ docker run --rm --user "${docker_uid}:${docker_gid}" \
 	-v "$(pwd):/repo:ro" \
 	-w /repo \
 	"${secret_scan_image}" \
-	"${secret_scan_mode}" /repo --no-banner --redact --exit-code 1
+	"${secret_scan_mode}" /repo "$@"
 
 printf '\n==> Run workflow lint\n'
 # Use actionlint in a container so CI and local runs use the same tool version.
