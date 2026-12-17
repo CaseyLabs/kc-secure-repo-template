@@ -1369,10 +1369,20 @@ EOF
 		grep -F -- 'scripts/template.sh release' docker.log | grep -Fq -- ':/workspace ' || fail 'release command should mount the repository read-write'
 		# syft and grype only read the archive and SBOM, so they cannot modify the
 		# checkout or the evidence they are reporting on.
-		syft_line=$(grep -F -- "${DEV_SCAN_SYFT_IMAGE_LOCK}" docker.log) || fail 'dist should run the digest-pinned syft image'
-		printf '%s\n' "${syft_line}" | grep -Fq -- ':/workspace:ro' || fail 'syft should mount the repository read-only'
+		syft_lines=$(grep -F -- "${DEV_SCAN_SYFT_IMAGE_LOCK}" docker.log) || fail 'dist should run the digest-pinned syft image'
+		! printf '%s\n' "${syft_lines}" | grep -Fvq -- ':/workspace:ro' || fail 'every syft run should mount the repository read-only'
 		grype_line=$(grep -F -- "${DEV_SCAN_GRYPE_IMAGE_LOCK}" docker.log) || fail 'dist should run the digest-pinned grype image'
 		printf '%s\n' "${grype_line}" | grep -Fq -- ':/workspace:ro' || fail 'grype should mount the repository read-only'
+		# grype cannot match GitHub Action advisories from an SPDX SBOM (the purl
+		# loses the github-action package type), so syft also writes a CycloneDX
+		# SBOM and grype scans that one. The SPDX SBOM stays for compatibility.
+		printf '%s\n' "${syft_lines}" | grep -Fq -- '-o spdx-json' || fail 'dist should still write the SPDX SBOM'
+		printf '%s\n' "${syft_lines}" | grep -Fq -- '-o cyclonedx-json' || fail 'dist should write a CycloneDX SBOM'
+		[ -e dist/template.spdx.json ] || fail 'dist should keep dist/template.spdx.json'
+		[ -e dist/template.cdx.json ] || fail 'dist should write dist/template.cdx.json'
+		printf '%s\n' "${grype_line}" | grep -Fq -- 'sbom:/workspace/dist/template.cdx.json' || fail 'grype should scan the CycloneDX SBOM'
+		grep -Fq 'dist/template.cdx.json' dist/SHA256SUMS || fail 'SHA256SUMS should cover the CycloneDX SBOM'
+		grep -Fq -- '- `dist/template.cdx.json`' dist/SECURITY-ANALYSIS.md || fail 'the CycloneDX SBOM should be listed as a release asset'
 
 		# The runtime image vulnerability scan (#93) is off by default: nothing is
 		# saved or scanned, and the release evidence does not mention it.

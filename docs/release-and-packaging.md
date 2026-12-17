@@ -26,7 +26,11 @@ same bytes when inputs match.
   evidence.
 - `dist/SHA256SUMS`: checksums for every other published asset, including the archive.
 - `dist/ARCHIVE-SHA256SUMS`: direct checksum for the template archive.
-- `dist/template.spdx.json`: SBOM output when `ENABLE_SBOM=true`.
+- `dist/template.spdx.json`: SPDX SBOM when `ENABLE_SBOM=true`.
+- `dist/template.cdx.json`: CycloneDX SBOM of the same archive when
+  `ENABLE_SBOM=true`; grype scans this one, because from SPDX it cannot match
+  GitHub Action advisories. The weekly reassessment scans it too, and falls back
+  to the SPDX SBOM, with a warning, for releases published before it existed.
 - `dist/grype-report.txt`: vulnerability scan output when `ENABLE_GRYPE=true`.
 - `dist/image-vuln-report.txt`: Trivy scan of the built runtime image when
   `PROJECT_SCAN_IMAGE_VULNS=true`; a HIGH or CRITICAL finding fails `make dist`.
