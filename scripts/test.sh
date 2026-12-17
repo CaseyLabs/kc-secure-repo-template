@@ -277,7 +277,7 @@ on:
 permissions: {}
 jobs:
   safe:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - run: echo safe
 EOF
@@ -291,7 +291,7 @@ on:
 permissions: {}
 jobs:
   unsafe:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -304,7 +304,7 @@ on:
 permissions: {}
 jobs:
   unsafe:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e # v7.0.1
         with:
@@ -317,7 +317,7 @@ on:
 permissions: {}
 jobs:
   unsafe:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - run: echo unsafe
 EOF
@@ -333,7 +333,7 @@ permissions:
   contents: write
 jobs:
   unsafe:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - run: echo unsafe
 EOF
@@ -345,7 +345,7 @@ permissions:
   contents: read
 jobs:
   unsafe:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - run: |
           echo "${{ github.event.pull_request.title }}"
@@ -361,7 +361,7 @@ on:
   pull_request:
 jobs:
   unsafe:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - run: echo unsafe
 EOF
@@ -387,7 +387,7 @@ permissions:
   contents: read
 jobs:
   unsafe:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - run: echo unsafe
 EOF
@@ -416,7 +416,7 @@ permissions:
   contents: read
 jobs:
   unsafe:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - run: echo unsafe
 EOF
@@ -444,7 +444,7 @@ on:
   pull_request:
 jobs:
   unsafe:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - run: echo unsafe
 EOF
@@ -858,6 +858,8 @@ EOF
 		printf '%s\n' "${actionlint_line}" | grep -Fq -- '-shellcheck=' && fail 'actionlint should keep shellcheck enabled'
 		printf '%s\n' "${actionlint_line}" | grep -Fq -- '--network=none' || fail 'actionlint should run without network access'
 		printf '%s\n' "${actionlint_line}" | grep -Fq -- ':/workspace:ro' || fail 'actionlint should mount the repository read-only'
+		# A checked-in .github/actionlint.yaml must not be able to ignore findings.
+		printf '%s\n' "${actionlint_line}" | grep -Fq -- '-config-file /tmp/actionlint.' || fail 'actionlint should use the config written by scan.sh'
 
 		# The legacy builder would also build the runtime stages from mutable tags.
 		: >docker.log

@@ -26,7 +26,7 @@ concurrency:
 jobs:
   scan:
     name: scan-repo
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       # fetch-depth: 0 preserves full history so betterleaks can scan commits, not
       # just files in the current checkout.

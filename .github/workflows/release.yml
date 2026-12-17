@@ -36,7 +36,7 @@ jobs:
   release:
     name: release-artifacts
     # GitHub-hosted Ubuntu runner used for Docker, Make, and artifact actions.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     env:
       RELEASE_TAG: ${{ github.event.inputs.release_tag || github.ref_name }}
     steps:

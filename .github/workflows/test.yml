@@ -29,7 +29,7 @@ jobs:
     name: detect-test-changes
     # Main always runs both test jobs, so it does not need a runner to inspect paths.
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     outputs:
       test_code: ${{ steps.changes.outputs.test_code }}
       test_repo: ${{ steps.changes.outputs.test_repo }}
@@ -53,7 +53,7 @@ jobs:
     name: test-code
     needs: detect-test-changes
     if: ${{ always() && (needs.detect-test-changes.result != 'success' || needs.detect-test-changes.outputs.test_code != 'false') }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - name: Require successful change detection
         if: ${{ github.event_name == 'pull_request' && needs.detect-test-changes.result != 'success' }}
@@ -74,7 +74,7 @@ jobs:
     name: test-repo
     needs: detect-test-changes
     if: ${{ always() && (needs.detect-test-changes.result != 'success' || needs.detect-test-changes.outputs.test_repo != 'false') }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - name: Require successful change detection
         if: ${{ github.event_name == 'pull_request' && needs.detect-test-changes.result != 'success' }}
