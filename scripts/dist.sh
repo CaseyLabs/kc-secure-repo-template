@@ -52,6 +52,19 @@ project_build_target=${PROJECT_BUILD_TARGET:-dev}
 # A non-dev target needs digest-pinned runtime locks; check before any docker
 # call (see require_runtime_locks).
 require_runtime_locks "${project_build_target}" "build the ${project_build_target} image in make dist"
+# The opt-in runtime image vulnerability scan (PROJECT_SCAN_IMAGE_VULNS) runs
+# here too, so its result becomes release evidence; check its settings and its
+# target's runtime locks before any docker call as well.
+load_image_scan_settings
+if [ "${scan_image_vulns}" = true ]; then
+	require_runtime_locks "${scan_image_target}" "scan the ${scan_image_target} image in make dist"
+fi
+# Remove the scan tarball and image on every exit. Each signal exits non-zero
+# (128 plus its number), which runs the EXIT trap once.
+trap cleanup_image_scan EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Match host uid/gid for bind-mounted files and persistent cache directories.
 docker_uid=${DOCKER_UID:-$(id -u)}
@@ -97,7 +110,7 @@ mkdir -p "${release_dir}"
 if [ "$(cd "${release_dir}" && pwd -P)" != "$(cd dist && pwd -P)" ]; then
 	cp dist/template-manifest.txt "${release_dir}/template-manifest.txt"
 fi
-rm -f "${release_dir}/SECURITY-ANALYSIS.md" "${release_dir}/SHA256SUMS" "${release_dir}/ARCHIVE-SHA256SUMS" "${release_dir}/grype-report.txt" "${release_dir}/template.spdx.json"
+rm -f "${release_dir}/SECURITY-ANALYSIS.md" "${release_dir}/SHA256SUMS" "${release_dir}/ARCHIVE-SHA256SUMS" "${release_dir}/grype-report.txt" "${release_dir}/template.spdx.json" "${release_dir}/image-vuln-report.txt"
 
 # Generate an SBOM first because Grype can scan it later. syft and grype only
 # read the archive and SBOM, so they mount the checkout read-only and write
@@ -141,6 +154,18 @@ if [ "${enable_grype}" = 'true' ]; then
 		-o table >"${release_dir}/grype-report.txt"
 fi
 
+# Scan the built runtime image when the project opted in, with the same build
+# args and hardened Trivy run as make scan. A HIGH or CRITICAL finding fails
+# the release before any evidence is written; the report stays in place for
+# review. The evidence names the pinned Trivy image, which fixes its version.
+if [ "${scan_image_vulns}" = true ]; then
+	printf '\n==> Run image vulnerability scan\n'
+	if ! scan_project_image_vulns "${project_dockerfile}" >"${release_dir}/image-vuln-report.txt"; then
+		printf 'image vulnerability scan failed for the %s image; see %s/image-vuln-report.txt\n' "${scan_image_target}" "${release_dir}" >&2
+		exit 1
+	fi
+fi
+
 # Record the final archive bytes before writing evidence that names them.
 sha256sum "${release_target}" >"${release_dir}/ARCHIVE-SHA256SUMS"
 archive_digest=$(cut -d ' ' -f 1 "${release_dir}/ARCHIVE-SHA256SUMS")
@@ -175,6 +200,9 @@ run_identity=${GITHUB_RUN_ID:-local}
 	if [ "${enable_grype}" = 'true' ]; then
 		printf -- '- `%s/grype-report.txt`\n' "${release_dir}"
 	fi
+	if [ "${scan_image_vulns}" = true ]; then
+		printf -- '- `%s/image-vuln-report.txt`\n' "${release_dir}"
+	fi
 	printf '\n## Workflow Artifact Bundle\n\n'
 	printf 'The complete `%s` directory is retained as the release workflow artifact bundle for CI evidence.\n\n' "${release_dir}"
 	printf -- '- `%s/ARCHIVE-SHA256SUMS` verifies the generated template archive.\n\n' "${release_dir}"
@@ -190,10 +218,21 @@ run_identity=${GITHUB_RUN_ID:-local}
 	else
 		printf -- '- Vulnerability scan: skipped.\n'
 	fi
+	# Recorded only when enabled, so the default report is unchanged. A failed
+	# scan stops make dist above, so a written report always records a pass.
+	if [ "${scan_image_vulns}" = true ]; then
+		printf -- '- Image vulnerability scan: `%s/image-vuln-report.txt`, target `%s`, Trivy `%s`, severity `HIGH,CRITICAL`, outcome `passed`.\n' \
+			"${release_dir}" "${scan_image_target}" "${DEV_SCAN_TRIVY_IMAGE_LOCK}"
+	fi
 	printf -- '- Publication exception: `%s`.\n' "${RELEASE_EXCEPTION_ID:-none}"
 	if [ -f "${release_dir}/grype-report.txt" ]; then
 		printf '\n## Vulnerability Scan\n\n```\n'
 		cat "${release_dir}/grype-report.txt"
+		printf '```\n'
+	fi
+	if [ "${scan_image_vulns}" = true ]; then
+		printf '\n## Image Vulnerability Scan\n\n```\n'
+		cat "${release_dir}/image-vuln-report.txt"
 		printf '```\n'
 	fi
 } >"${release_dir}/SECURITY-ANALYSIS.md"
@@ -204,7 +243,7 @@ run_identity=${GITHUB_RUN_ID:-local}
 	sha256sum "${release_dir}/ARCHIVE-SHA256SUMS"
 	sha256sum "${release_dir}/SECURITY-ANALYSIS.md"
 	sha256sum "${release_dir}/template-manifest.txt"
-	for asset in template.spdx.json grype-report.txt; do
+	for asset in template.spdx.json grype-report.txt image-vuln-report.txt; do
 		if [ -f "${release_dir}/${asset}" ]; then
 			sha256sum "${release_dir}/${asset}"
 		fi
