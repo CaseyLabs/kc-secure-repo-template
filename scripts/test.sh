@@ -822,13 +822,43 @@ EOF
 		sed -e "/^DEV_K8S_HELM_IMAGE=/d" config/project.cfg >config/project.cfg.test
 		. ./config/lockfile.cfg
 
-		# Without Git metadata the secret scan falls back to a plain directory scan.
+		# Without Git metadata the secret scan falls back to a plain filesystem
+		# scan: betterleaks v2 calls it `fs` (v1 and gitleaks called it `dir`).
 		PATH="${workdir}/fake-bin:${PATH}" sh ./scripts/scan.sh config/project.cfg.test >${TMPDIR}/template-scan-args.txt
 		secret_line=$(grep -F -- "${DEV_SCAN_BETTERLEAKS_IMAGE_LOCK}" docker.log) || fail 'scan should run the digest-pinned betterleaks image'
-		printf '%s\n' "${secret_line}" | grep -Eq "${DEV_SCAN_BETTERLEAKS_IMAGE_LOCK} dir /repo( |$)" || fail 'scan should use betterleaks dir without Git metadata'
+		printf '%s\n' "${secret_line}" | grep -Eq "${DEV_SCAN_BETTERLEAKS_IMAGE_LOCK} fs /repo( |$)" || fail 'scan should use betterleaks v2 fs without Git metadata'
 		printf '%s\n' "${secret_line}" | grep -Fq -- '--network=none' || fail 'secret scan should run without network access'
 		printf '%s\n' "${secret_line}" | grep -Fq -- ':/repo:ro' || fail 'secret scan should mount the repository read-only'
 		printf '%s\n' "${secret_line}" | grep -Fq -- '--validation' && fail 'secret scan must not validate findings against live APIs'
+		# v2 reads BETTERLEAKS_VALIDATE/BETTERLEAKS_ANALYZE from the environment,
+		# and its -v means --validate, so detection-only is spelled out.
+		printf '%s\n' "${secret_line}" | grep -Fq -- ' --validate=false' || fail 'betterleaks v2 should be told not to validate findings'
+		printf '%s\n' "${secret_line}" | grep -Fq -- ' --analyze=false' || fail 'betterleaks v2 should be told not to analyze findings'
+		# Only look after the image: the docker run options before it use -v for mounts.
+		printf '%s\n' "${secret_line#*"${DEV_SCAN_BETTERLEAKS_IMAGE_LOCK}"}" | grep -Eq -- ' -v( |$)' && fail 'secret scan must not pass -v, which enables validation in betterleaks v2'
+
+		# A derived repository still pinned to betterleaks v1 keeps the v1 command
+		# and flags, which v2 renamed. The version
+		# comes from the reviewed selector.
+		sed -e "s#^DEV_SCAN_BETTERLEAKS_IMAGE=.*#DEV_SCAN_BETTERLEAKS_IMAGE='ghcr.io/betterleaks/betterleaks:v1.10.1'#" config/project.cfg.test >config/project.cfg.v1
+		: >docker.log
+		PATH="${workdir}/fake-bin:${PATH}" sh ./scripts/scan.sh config/project.cfg.v1 >${TMPDIR}/template-scan-args-v1.txt
+		secret_line=$(grep -F -- "${DEV_SCAN_BETTERLEAKS_IMAGE_LOCK}" docker.log) || fail 'scan should run the digest-pinned betterleaks image for a v1 selector'
+		printf '%s\n' "${secret_line}" | grep -Eq "${DEV_SCAN_BETTERLEAKS_IMAGE_LOCK} dir /repo( |$)" || fail 'scan should use betterleaks dir for a v1 selector'
+		printf '%s\n' "${secret_line}" | grep -Fq -- '--validate=' && fail 'scan should not pass v2-only flags to betterleaks v1'
+
+		# betterleaks v2 never loads a repository config file, so a checked-in one
+		# would silently stop applying its custom rules. Refuse instead.
+		printf '%s\n' 'title = "custom"' >.gitleaks.toml
+		: >docker.log
+		if PATH="${workdir}/fake-bin:${PATH}" sh ./scripts/scan.sh config/project.cfg.test >${TMPDIR}/template-scan-args-config.txt 2>&1; then
+			fail 'scan should refuse a repository .gitleaks.toml under betterleaks v2'
+		fi
+		grep -Fq '.gitleaks.toml' ${TMPDIR}/template-scan-args-config.txt || fail 'repository config refusal should name the file'
+		! grep -F -- "${DEV_SCAN_BETTERLEAKS_IMAGE_LOCK}" docker.log | grep -Fq ' /repo' || fail 'scan should refuse a repository config before running betterleaks'
+		rm .gitleaks.toml
+		: >docker.log
+		PATH="${workdir}/fake-bin:${PATH}" sh ./scripts/scan.sh config/project.cfg.test >${TMPDIR}/template-scan-args.txt
 		# The opt-in image vulnerability scan is off by default and silent when off.
 		! grep -Fq 'save ' docker.log || fail 'scan should not save an image when the vulnerability scan is off'
 		! grep -Fq ' image --input ' docker.log || fail 'scan should not run the image vulnerability scan by default'
@@ -885,6 +915,7 @@ EOF
 		: >docker.log
 		PATH="${workdir}/fake-bin:${PATH}" sh ./scripts/scan.sh config/project.cfg.test >${TMPDIR}/template-scan-args-legacy.txt
 		grep -Fq -- "${legacy_image} git /repo" docker.log || fail 'scan should fall back to the legacy DEV_SCAN_GITLEAKS_IMAGE_LOCK'
+		grep -F -- "${legacy_image}" docker.log | grep -Fq -- '--validate=' && fail 'scan should not pass betterleaks v2 flags to gitleaks'
 
 		# An unpinned legacy lock is reported under the variable that is set.
 		sed -e "s#^DEV_SCAN_GITLEAKS_IMAGE_LOCK=.*#DEV_SCAN_GITLEAKS_IMAGE_LOCK='ghcr.io/example/legacy-secret-scanner:v1'#" config/lockfile.cfg >config/lockfile.cfg.new
