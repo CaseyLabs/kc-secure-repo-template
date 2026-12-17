@@ -75,6 +75,44 @@ PR titles and commit subjects follow `docs/gitops-conventions.md`:
 - Vulnerability-fix PRs from Dependabot alerts skip both the schedule and the
   cooldown, so they open on the next daily run.
 
+## Auto-merge
+
+Every Renovate PR, routine and vulnerability-fix, merges itself once the
+required checks pass, with no review needed:
+
+- `.github/renovate.json` sets `"automerge": true` with
+  `"platformAutomerge": true`, so Renovate turns on GitHub's native auto-merge
+  when it opens the PR. GitHub, not Renovate, does the merge, and only after
+  the default-branch ruleset's required checks (`test-code`, `test-repo`,
+  `scan-repo`) succeed.
+- Merges use squash (`"automergeStrategy": "squash"`), so `main` gets one
+  `[deps] ...` commit per PR.
+- A failing or cancelled check leaves the PR open with auto-merge still
+  armed. Push a fix to the branch, or close the PR so Renovate skips that
+  version.
+- The ruleset requires branches to be up to date, so after one PR merges the
+  others fall behind. Renovate rebases them on its next daily run and GitHub
+  merges each once its checks pass again.
+- The 7-day cooldown above still applies to routine updates, so nothing merges
+  until a release has been public for a week. Vulnerability fixes skip it and
+  merge as soon as their checks pass.
+
+- Auto-merge never publishes a release. `release.yml` runs only when a `v*`
+  tag is pushed or a maintainer starts it from the Actions tab, and Renovate
+  never creates tags, so merged dependency updates wait on `main` until you
+  cut the next release by hand.
+
+Repository settings this relies on:
+
+- Settings → General → Pull Requests → **Allow auto-merge** is on.
+- The default-branch ruleset requires the three checks above, needs 0
+  approving reviews, and allows squash merges. If you add a required review,
+  Renovate PRs wait for it instead of merging.
+
+To turn auto-merge off for one kind of update, add `"automerge": false` to its
+`packageRules` entry; for example, match `"matchUpdateTypes": ["major"]` to
+review major upgrades by hand.
+
 ## Why not Dependabot version updates
 
 - Dependabot cannot parse the `# renovate:` selectors in `config/project.cfg`.
@@ -114,7 +152,8 @@ DEV_SCAN_ENABLE_RENOVATE=false
 
 ## Review Expectations
 
-For dependency update PRs:
+For dependency update PRs that need a person (a failed check, or auto-merge
+turned off for that update):
 
 - confirm the version selector changed for the intended dependency
 - confirm `config/lockfile.cfg` changed when a locked image was updated
