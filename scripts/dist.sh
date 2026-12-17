@@ -110,7 +110,7 @@ mkdir -p "${release_dir}"
 if [ "$(cd "${release_dir}" && pwd -P)" != "$(cd dist && pwd -P)" ]; then
 	cp dist/template-manifest.txt "${release_dir}/template-manifest.txt"
 fi
-rm -f "${release_dir}/SECURITY-ANALYSIS.md" "${release_dir}/SHA256SUMS" "${release_dir}/ARCHIVE-SHA256SUMS" "${release_dir}/grype-report.txt" "${release_dir}/template.spdx.json" "${release_dir}/image-vuln-report.txt"
+rm -f "${release_dir}/SECURITY-ANALYSIS.md" "${release_dir}/SHA256SUMS" "${release_dir}/ARCHIVE-SHA256SUMS" "${release_dir}/grype-report.txt" "${release_dir}/template.spdx.json" "${release_dir}/template.cdx.json" "${release_dir}/image-vuln-report.txt"
 
 # Generate an SBOM first because Grype can scan it later. syft and grype only
 # read the archive and SBOM, so they mount the checkout read-only and write
@@ -121,19 +121,26 @@ if [ "${enable_sbom}" = 'true' ]; then
 	require_pinned_lock DEV_SCAN_SYFT_IMAGE_LOCK "${syft_image}" 'run syft'
 	source_path="/workspace/${release_target}"
 	[ -d "${release_target}" ] && source_path="dir:${source_path}"
-	docker run --rm --user "${docker_uid}:${docker_gid}" \
-		--cap-drop=ALL \
-		--security-opt=no-new-privileges:true \
-		-e HOME="${docker_home}" \
-		-e XDG_CACHE_HOME="${docker_cache_home}" \
-		-v "${docker_home_source}:${docker_home}" \
-		-v "${docker_tmpdir}:/tmp" \
-		-v "$(pwd):/workspace:ro" \
-		"${syft_image}" \
-		"${source_path}" \
-		--source-name "${release_name}" \
-		--source-version "${release_version}" \
-		-o spdx-json >"${release_dir}/template.spdx.json"
+	# Two SBOMs of the same archive. grype scans the CycloneDX one: from SPDX it
+	# cannot match GitHub Action advisories, because the SPDX purl loses the
+	# github-action package type, so a vulnerable pinned action would pass
+	# unnoticed. The SPDX SBOM stays for consumers that expect it. Each format
+	# is its own syft run so both keep the read-only checkout and stdout output.
+	for sbom_format in spdx-json:template.spdx.json cyclonedx-json:template.cdx.json; do
+		docker run --rm --user "${docker_uid}:${docker_gid}" \
+			--cap-drop=ALL \
+			--security-opt=no-new-privileges:true \
+			-e HOME="${docker_home}" \
+			-e XDG_CACHE_HOME="${docker_cache_home}" \
+			-v "${docker_home_source}:${docker_home}" \
+			-v "${docker_tmpdir}:/tmp" \
+			-v "$(pwd):/workspace:ro" \
+			"${syft_image}" \
+			"${source_path}" \
+			--source-name "${release_name}" \
+			--source-version "${release_version}" \
+			-o "${sbom_format%%:*}" >"${release_dir}/${sbom_format#*:}"
+	done
 fi
 
 # Run vulnerability scanning only when enabled and after the SBOM exists.
@@ -149,7 +156,7 @@ if [ "${enable_grype}" = 'true' ]; then
 		-v "${docker_tmpdir}:/tmp" \
 		-v "$(pwd):/workspace:ro" \
 		"${grype_image}" \
-		"sbom:/workspace/${release_dir}/template.spdx.json" \
+		"sbom:/workspace/${release_dir}/template.cdx.json" \
 		--fail-on "${grype_fail_on}" \
 		-o table >"${release_dir}/grype-report.txt"
 fi
@@ -196,6 +203,7 @@ run_identity=${GITHUB_RUN_ID:-local}
 	printf -- '- `%s/template-manifest.txt`\n' "${release_dir}"
 	if [ "${enable_sbom}" = 'true' ]; then
 		printf -- '- `%s/template.spdx.json`\n' "${release_dir}"
+		printf -- '- `%s/template.cdx.json`\n' "${release_dir}"
 	fi
 	if [ "${enable_grype}" = 'true' ]; then
 		printf -- '- `%s/grype-report.txt`\n' "${release_dir}"
@@ -209,7 +217,7 @@ run_identity=${GITHUB_RUN_ID:-local}
 	printf '## Controls\n\n'
 	printf -- '- Checksums: `%s/SHA256SUMS` covers the published release assets generated before the checksum file.\n' "${release_dir}"
 	if [ "${enable_sbom}" = 'true' ]; then
-		printf -- '- SBOM: `%s/template.spdx.json`\n' "${release_dir}"
+		printf -- '- SBOM: `%s/template.spdx.json` (SPDX) and `%s/template.cdx.json` (CycloneDX, scanned by grype)\n' "${release_dir}" "${release_dir}"
 	else
 		printf -- '- SBOM: skipped.\n'
 	fi
@@ -243,7 +251,7 @@ run_identity=${GITHUB_RUN_ID:-local}
 	sha256sum "${release_dir}/ARCHIVE-SHA256SUMS"
 	sha256sum "${release_dir}/SECURITY-ANALYSIS.md"
 	sha256sum "${release_dir}/template-manifest.txt"
-	for asset in template.spdx.json grype-report.txt image-vuln-report.txt; do
+	for asset in template.spdx.json template.cdx.json grype-report.txt image-vuln-report.txt; do
 		if [ -f "${release_dir}/${asset}" ]; then
 			sha256sum "${release_dir}/${asset}"
 		fi

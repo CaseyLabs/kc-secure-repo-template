@@ -27,10 +27,19 @@ while IFS= read -r tag; do
 	case "${tag}" in *[!A-Za-z0-9._-]*) printf 'invalid release tag from API\n' >&2; exit 1 ;; esac
 	release_dir="${output_dir}/${tag}"
 	mkdir -p "${release_dir}"
-	if ! gh release download "${tag}" --repo "${repo}" --pattern template.spdx.json --dir "${release_dir}" --clobber; then
-		printf 'missing retained SBOM for %s\n' "${tag}" >&2
-		failed=true
-		continue
+	# Prefer the CycloneDX SBOM: from SPDX, grype cannot match GitHub Action
+	# advisories (the purl loses the github-action package type). Releases made
+	# before make dist wrote it only have the SPDX SBOM; scan that and say what
+	# it cannot cover, rather than skip the release.
+	sbom=template.cdx.json
+	if ! gh release download "${tag}" --repo "${repo}" --pattern "${sbom}" --dir "${release_dir}" --clobber 2>/dev/null; then
+		sbom=template.spdx.json
+		if ! gh release download "${tag}" --repo "${repo}" --pattern "${sbom}" --dir "${release_dir}" --clobber; then
+			printf 'missing retained SBOM for %s\n' "${tag}" >&2
+			failed=true
+			continue
+		fi
+		printf 'warning: %s has no CycloneDX SBOM; scanning its SPDX SBOM, which cannot match GitHub Action advisories\n' "${tag}" >&2
 	fi
 	# The scanner runs nonroot, so give its database and scratch files a
 	# writable mount instead of relying on the image's root-owned /tmp.
@@ -39,7 +48,7 @@ while IFS= read -r tag; do
 		-e HOME=/tmp -e XDG_CACHE_HOME=/tmp/cache -e GRYPE_DB_CACHE_DIR=/tmp/grype-db \
 		-v "${scanner_tmp}:/tmp" \
 		-v "$(pwd)/${release_dir}:/evidence:ro" "${image}" \
-		"sbom:/evidence/template.spdx.json" --fail-on critical -o table >"${release_dir}/grype-report.txt"; then
+		"sbom:/evidence/${sbom}" --fail-on critical -o table >"${release_dir}/grype-report.txt"; then
 		printf 'new critical finding or scanner failure for %s\n' "${tag}" >&2
 		failed=true
 	fi

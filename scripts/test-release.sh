@@ -145,4 +145,42 @@ PATH="${test_dir}/bin:${PATH}" GITHUB_REPOSITORY=example/repo GH_TOKEN=test-toke
 	REASSESS_OUTPUT_DIR="${test_dir}/reassessment" \
 	sh scripts/reassess-releases.sh >/dev/null || fail 'empty release list should pass reassessment'
 [ ! -s "${test_dir}/reassessment/tags.txt" ] || fail 'empty release list produced tags'
+# Reassessment scans each release's CycloneDX SBOM, because grype cannot match
+# GitHub Action advisories from SPDX. Releases published before the CycloneDX
+# SBOM existed fall back to their SPDX SBOM, with a warning that says so.
+cat >"${test_dir}/bin/gh" <<'EOF'
+#!/bin/sh
+case "$1 $2" in
+'release list') printf '%s\n' '[{"tagName":"v2.0.0","isDraft":false,"isPrerelease":false,"publishedAt":"2026-12-01T00:00:00Z"},{"tagName":"v1.0.0","isDraft":false,"isPrerelease":false,"publishedAt":"2026-01-01T00:00:00Z"}]' ;;
+'release download')
+	tag=$3
+	shift 3
+	while [ "$#" -gt 0 ]; do
+		case "$1" in
+		--pattern) pattern=$2; shift ;;
+		--dir) dir=$2; shift ;;
+		esac
+		shift
+	done
+	# v1.0.0 predates the CycloneDX SBOM.
+	[ "${tag}" = v1.0.0 ] && [ "${pattern}" = template.cdx.json ] && exit 1
+	: >"${dir}/${pattern}"
+	;;
+*) exit 1 ;;
+esac
+EOF
+cat >"${test_dir}/bin/docker" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"${DOCKER_LOG}"
+EOF
+chmod +x "${test_dir}/bin/gh" "${test_dir}/bin/docker"
+: >"${test_dir}/docker.log"
+PATH="${test_dir}/bin:${PATH}" GITHUB_REPOSITORY=example/repo GH_TOKEN=test-token DOCKER_LOG="${test_dir}/docker.log" \
+	REASSESS_OUTPUT_DIR="${test_dir}/reassessment-sboms" \
+	sh scripts/reassess-releases.sh >/dev/null 2>"${test_dir}/reassess-sbom-stderr" || fail 'reassessment should pass when each release has an SBOM'
+grep -Fq 'sbom:/evidence/template.cdx.json' "${test_dir}/docker.log" || fail 'reassessment should scan the CycloneDX SBOM when the release has one'
+grep -Fq 'sbom:/evidence/template.spdx.json' "${test_dir}/docker.log" || fail 'reassessment should fall back to the SPDX SBOM for older releases'
+[ "$(grep -c 'sbom:' "${test_dir}/docker.log")" -eq 2 ] || fail 'reassessment should scan exactly one SBOM per release'
+grep -Fq 'v1.0.0 has no CycloneDX SBOM' "${test_dir}/reassess-sbom-stderr" || fail 'the SPDX fallback should warn that GitHub Action advisories are not matched'
+! grep -Fq 'v2.0.0 has no CycloneDX SBOM' "${test_dir}/reassess-sbom-stderr" || fail 'a release with a CycloneDX SBOM should not warn'
 printf 'release policy and archive validation checks passed\n'
