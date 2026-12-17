@@ -36,6 +36,9 @@ case "${PROJECT_NAME}" in
 *) src_name=${PROJECT_NAME}-example ;;
 esac
 src_image="${src_name}:local"
+# Derived repositories may point every build at their own Dockerfile, as make
+# scan and make dist already allow.
+project_dockerfile=${PROJECT_DOCKERFILE:-Dockerfile}
 
 # Match container file ownership to the current host user so generated files stay editable.
 docker_uid=${DOCKER_UID:-$(id -u)}
@@ -57,11 +60,12 @@ if [ -n "${project_runtime_image}" ]; then
 	require_runtime_locks runtime "build PROJECT_RUNTIME_IMAGE"
 	printf '\n==> Build runtime image\n'
 	# Plain `docker build` (no Buildx cache) keeps this path simple; the stage is small.
+	# Both locks were just checked, so runtime_build_args passes both.
+	# shellcheck disable=SC2046
 	docker build \
-		--build-arg RUNTIME_BUILD_IMAGE="${DEV_GO_IMAGE_LOCK}" \
-		--build-arg RUNTIME_BASE_IMAGE="${DEV_DISTROLESS_STATIC_IMAGE_LOCK}" \
+		$(runtime_build_args) \
 		--target runtime \
-		-f Dockerfile \
+		-f "${project_dockerfile}" \
 		-t "${project_runtime_image}" .
 fi
 
@@ -75,7 +79,7 @@ if [ -n "${DOCKER_BUILD_EXTRA_ARGS:-}" ]; then
 		--build-arg DEV_PACKAGE_SNAPSHOT="${DEV_PACKAGE_SNAPSHOT_LOCK}" \
 		--build-arg DEBIAN_APT_SNAPSHOT="${DEV_PACKAGE_SNAPSHOT_LOCK}" \
 		--target dev \
-		-f Dockerfile \
+		-f "${project_dockerfile}" \
 		-t "${src_image}" .
 else
 	# Build the dev image first; later steps run inside this container.
@@ -84,7 +88,7 @@ else
 		--build-arg DEV_PACKAGE_SNAPSHOT="${DEV_PACKAGE_SNAPSHOT_LOCK}" \
 		--build-arg DEBIAN_APT_SNAPSHOT="${DEV_PACKAGE_SNAPSHOT_LOCK}" \
 		--target dev \
-		-f Dockerfile \
+		-f "${project_dockerfile}" \
 		-t "${src_image}" .
 fi
 

@@ -116,19 +116,7 @@ check_commit_attribution_policy
 # $1 is the target and $2 the image tag. The RUNTIME_* locks were checked up
 # front by require_runtime_locks; each is passed whenever it is set (see there).
 build_scan_target() {
-	# GitHub Actions can opt into Buildx cache export/import without changing local defaults.
-	build_command=build
-	[ -z "${DOCKER_BUILD_EXTRA_ARGS:-}" ] || build_command="buildx build --load ${DOCKER_BUILD_EXTRA_ARGS}"
-	# shellcheck disable=SC2086
-	docker ${build_command} \
-		--build-arg DEV_BASE_IMAGE="${DEV_BASE_IMAGE_LOCK:-${DEV_BASE_IMAGE}}" \
-		--build-arg DEV_PACKAGE_SNAPSHOT="${DEV_PACKAGE_SNAPSHOT_LOCK}" \
-		--build-arg DEBIAN_APT_SNAPSHOT="${DEV_PACKAGE_SNAPSHOT_LOCK}" \
-		${DEV_GO_IMAGE_LOCK:+--build-arg RUNTIME_BUILD_IMAGE=${DEV_GO_IMAGE_LOCK}} \
-		${DEV_DISTROLESS_STATIC_IMAGE_LOCK:+--build-arg RUNTIME_BASE_IMAGE=${DEV_DISTROLESS_STATIC_IMAGE_LOCK}} \
-		--target "$1" \
-		-f "${project_dockerfile}" \
-		-t "$2" .
+	build_project_image "${project_dockerfile}" "$1" "$2"
 }
 
 printf '\n==> Build project image\n'
@@ -258,6 +246,45 @@ run_workflow_security_scan "${zizmor_scan_image}" "$(pwd)"
 trivy_scan_image=${DEV_SCAN_TRIVY_IMAGE_LOCK}
 require_pinned_lock DEV_SCAN_TRIVY_IMAGE_LOCK "${trivy_scan_image}" 'run trivy'
 
+# Run the pinned Trivy image with the hardening and output settings every Trivy
+# run shares: non-root user, no capabilities, no privilege escalation, a cache
+# in the Docker home, HIGH/CRITICAL findings only, non-zero exit on a finding,
+# and no version check. Arguments before `--` are extra `docker run` options
+# (network, mounts, working directory); arguments after it are the Trivy
+# subcommand, flags and target. The loop rebuilds "$@" in place, swapping the
+# `--` for the image, so every argument keeps its own quoting (POSIX sh has no
+# arrays). Trivy accepts flags after the target, so the shared flags go last.
+run_trivy() {
+	trivy_args_left=$#
+	trivy_image_added=false
+	while [ "${trivy_args_left}" -gt 0 ]; do
+		trivy_arg=$1
+		shift
+		if [ "${trivy_arg}" = -- ] && [ "${trivy_image_added}" = false ]; then
+			set -- "$@" "${trivy_scan_image}"
+			trivy_image_added=true
+		else
+			set -- "$@" "${trivy_arg}"
+		fi
+		trivy_args_left=$((trivy_args_left - 1))
+	done
+	[ "${trivy_image_added}" = true ] || {
+		printf 'run_trivy needs -- between docker options and Trivy arguments\n' >&2
+		return 1
+	}
+	docker run --rm --user "${docker_uid}:${docker_gid}" \
+		--cap-drop=ALL \
+		--security-opt=no-new-privileges:true \
+		-e HOME="${docker_home}" \
+		-e XDG_CACHE_HOME="${docker_cache_home}" \
+		-e TRIVY_CACHE_DIR="${docker_cache_home}/trivy" \
+		-v "${docker_home_source}:${docker_home}" \
+		"$@" \
+		--severity HIGH,CRITICAL \
+		--exit-code 1 \
+		--skip-version-check
+}
+
 printf '\n==> Run misconfiguration scan\n'
 # Trivy complements the other scanners by checking Dockerfile and Terraform
 # posture issues. It runs offline from the checks bundled in the pinned image
@@ -271,18 +298,12 @@ printf '\n==> Run misconfiguration scan\n'
 # gitignored .cache and .tmp trees so local runs match a fresh CI checkout.
 # --tf-exclude-downloaded-modules also covers modules the evaluator loads
 # through .terraform/modules/modules.json, including other Terraform roots.
-docker run --rm --user "${docker_uid}:${docker_gid}" \
-	--cap-drop=ALL \
-	--security-opt=no-new-privileges:true \
+run_trivy \
 	--network=none \
-	-e HOME="${docker_home}" \
-	-e XDG_CACHE_HOME="${docker_cache_home}" \
-	-e TRIVY_CACHE_DIR="${docker_cache_home}/trivy" \
-	-v "${docker_home_source}:${docker_home}" \
 	-v "${docker_tmpdir}:/tmp" \
 	-v "$(pwd):/workspace:ro" \
 	-w /workspace \
-	"${trivy_scan_image}" \
+	-- \
 	fs \
 	--scanners misconfig \
 	--misconfig-scanners dockerfile,terraform \
@@ -291,9 +312,6 @@ docker run --rm --user "${docker_uid}:${docker_gid}" \
 	--skip-dirs /workspace/.tmp \
 	--tf-exclude-downloaded-modules \
 	--ignorefile /workspace/config/.trivyignore \
-	--severity HIGH,CRITICAL \
-	--exit-code 1 \
-	--skip-version-check \
 	--skip-check-update \
 	/workspace
 
@@ -309,44 +327,26 @@ if [ "${scan_image_vulns}" = true ]; then
 	# vulnerability database. So it gets only the tarball and the reviewed ignore
 	# file, read-only, plus its own cache in the Docker home, not the shared temp
 	# directory.
-	docker run --rm --user "${docker_uid}:${docker_gid}" \
-		--cap-drop=ALL \
-		--security-opt=no-new-privileges:true \
-		-e HOME="${docker_home}" \
-		-e XDG_CACHE_HOME="${docker_cache_home}" \
-		-e TRIVY_CACHE_DIR="${docker_cache_home}/trivy" \
-		-v "${docker_home_source}:${docker_home}" \
+	run_trivy \
 		-v "${scan_image_tar}:/scan/image.tar:ro" \
 		-v "$(pwd)/config/.trivyignore:/scan/.trivyignore:ro" \
-		"${trivy_scan_image}" \
+		-- \
 		image \
 		--input /scan/image.tar \
 		--ignorefile /scan/.trivyignore \
-		--scanners vuln \
-		--severity HIGH,CRITICAL \
-		--exit-code 1 \
-		--skip-version-check
+		--scanners vuln
 fi
 
 printf '\n==> Run Kubernetes manifest scan\n'
 if [ -n "${k8s_render_file_scan_path}" ]; then
-	docker run --rm --user "${docker_uid}:${docker_gid}" \
-		--cap-drop=ALL \
-		--security-opt=no-new-privileges:true \
+	run_trivy \
 		--network=none \
-		-e HOME="${docker_home}" \
-		-e XDG_CACHE_HOME="${docker_cache_home}" \
-		-e TRIVY_CACHE_DIR="${docker_cache_home}/trivy" \
-		-v "${docker_home_source}:${docker_home}" \
 		-v "${docker_tmpdir}:/tmp" \
 		-v "$(pwd):/workspace:ro" \
 		-w /workspace \
-		"${trivy_scan_image}" \
+		-- \
 		config \
 		--ignorefile /workspace/config/.trivyignore \
-		--severity HIGH,CRITICAL \
-		--exit-code 1 \
-		--skip-version-check \
 		--skip-check-update \
 		"${k8s_render_file_scan_path}"
 else
