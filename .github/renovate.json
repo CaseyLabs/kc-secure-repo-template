@@ -4,7 +4,8 @@
     "Renovate opens every dependency update PR for this repository (Dependabot alerts stay on for detection only).",
     "Routine updates are created on Mondays (UTC); vulnerability-fix PRs skip the schedule and cooldown.",
     "prCreation not-pending holds each routine PR until its 7-day stability check passes, because strict filtering cannot hold back digest-only refreshes.",
-    "PR titles and commits follow docs/gitops-conventions.md: [deps] <scope>: <summary>; each package rule sets its scope."
+    "PR titles and commits follow docs/gitops-conventions.md: [deps] <scope>: <summary>; each package rule sets its scope.",
+    "Every Renovate PR auto-merges through GitHub native auto-merge once the ruleset's required checks (test-code, test-repo, scan-repo) pass; a failing check leaves the PR open for review."
   ],
   "extends": [
     "config:recommended",
@@ -22,6 +23,14 @@
   "postUpdateOptions": [
     "gomodTidy"
   ],
+  "automerge": true,
+  "platformAutomerge": true,
+  "automergeType": "pr",
+  "automergeStrategy": "squash",
+  "vulnerabilityAlerts": {
+    "automerge": true,
+    "commitMessagePrefix": "[security] deps:"
+  },
   "commitMessagePrefix": "[deps] renovate:",
   "commitMessageAction": "update",
   "customManagers": [
