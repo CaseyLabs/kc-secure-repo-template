@@ -53,6 +53,35 @@ require_runtime_locks() {
 	require_pinned_lock DEV_DISTROLESS_STATIC_IMAGE_LOCK "${DEV_DISTROLESS_STATIC_IMAGE_LOCK:-}" "$2"
 }
 
+# Print the RUNTIME_* --build-arg words for each runtime lock that is set, for
+# unquoted use in a docker build command line. A blank lock is left out: an
+# empty --build-arg would override the Dockerfile's `ARG X=default` and leave a
+# blank FROM (see require_runtime_locks). Lock values are image references and
+# never contain spaces, so word splitting is safe here.
+runtime_build_args() {
+	[ -z "${DEV_GO_IMAGE_LOCK:-}" ] || printf ' --build-arg RUNTIME_BUILD_IMAGE=%s' "${DEV_GO_IMAGE_LOCK}"
+	[ -z "${DEV_DISTROLESS_STATIC_IMAGE_LOCK:-}" ] || printf ' --build-arg RUNTIME_BASE_IMAGE=%s' "${DEV_DISTROLESS_STATIC_IMAGE_LOCK}"
+}
+
+# Build target $2 of Dockerfile $1 as image $3 with the pinned dev and runtime
+# build args. make scan and make dist share this so their args never drift;
+# callers check the runtime locks first with require_runtime_locks. GitHub
+# Actions can opt into a Buildx cache through DOCKER_BUILD_EXTRA_ARGS without
+# changing local defaults.
+build_project_image() {
+	build_command=build
+	[ -z "${DOCKER_BUILD_EXTRA_ARGS:-}" ] || build_command="buildx build --load ${DOCKER_BUILD_EXTRA_ARGS}"
+	# shellcheck disable=SC2046,SC2086
+	docker ${build_command} \
+		--build-arg DEV_BASE_IMAGE="${DEV_BASE_IMAGE_LOCK:-${DEV_BASE_IMAGE}}" \
+		--build-arg DEV_PACKAGE_SNAPSHOT="${DEV_PACKAGE_SNAPSHOT_LOCK}" \
+		--build-arg DEBIAN_APT_SNAPSHOT="${DEV_PACKAGE_SNAPSHOT_LOCK}" \
+		$(runtime_build_args) \
+		--target "$2" \
+		-f "$1" \
+		-t "$3" .
+}
+
 # Exit when the legacy builder is requested, and otherwise force BuildKit.
 # Without BuildKit, `docker build --target dev` still builds every stage above
 # `dev` in the Dockerfile, including the optional runtime stages from their

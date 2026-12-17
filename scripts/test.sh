@@ -18,6 +18,16 @@ list_template_files() {
 	sh ./scripts/template.sh files
 }
 
+# Copy the packaged template files from repository $1 into the current
+# directory, so a test works on a disposable fixture and never on the checkout.
+# The file list comes from scripts/template.sh, the same manifest packaging uses.
+copy_template_fixture() {
+	(cd "$1" && sh scripts/template.sh files) >files.txt
+	tar -C "$1" -cf fixture.tar -T files.txt
+	tar -xf fixture.tar
+	rm fixture.tar files.txt
+}
+
 # Print a consistent failure prefix and stop immediately.
 fail() {
 	printf 'FAIL: %s\n' "$1" >&2
@@ -373,10 +383,7 @@ test_workflow_issue_comment_is_rejected() {
 
 	(
 		cd "${workdir}"
-		(cd "${root_dir}" && sh scripts/template.sh files) >files.txt
-		tar -C "${root_dir}" -cf fixture.tar -T files.txt
-		tar -xf fixture.tar
-		rm fixture.tar files.txt
+		copy_template_fixture "${root_dir}"
 		cat >.github/workflows/unsafe.yml <<'EOF'
 name: unsafe
 on:
@@ -434,10 +441,7 @@ test_workflow_missing_permissions_is_rejected() {
 
 	(
 		cd "${workdir}"
-		(cd "${root_dir}" && sh scripts/template.sh files) >files.txt
-		tar -C "${root_dir}" -cf fixture.tar -T files.txt
-		tar -xf fixture.tar
-		rm fixture.tar files.txt
+		copy_template_fixture "${root_dir}"
 		cat >.github/workflows/unsafe.yml <<'EOF'
 name: unsafe
 on:
@@ -513,10 +517,7 @@ EOF
 
 	(
 		cd "${workdir}"
-		(cd "${root_dir}" && sh scripts/template.sh files) >files.txt
-		tar -C "${root_dir}" -cf fixture.tar -T files.txt
-		tar -xf fixture.tar
-		rm fixture.tar files.txt
+		copy_template_fixture "${root_dir}"
 		sed \
 			-e "/^DEV_K8S_HELM_IMAGE=/d" \
 			-e "/^DEV_K8S_KUBECTL_IMAGE=/d" \
@@ -555,10 +556,7 @@ EOF
 
 	(
 		cd "${workdir}"
-		(cd "${root_dir}" && sh scripts/template.sh files) >files.txt
-		tar -C "${root_dir}" -cf fixture.tar -T files.txt
-		tar -xf fixture.tar
-		rm fixture.tar files.txt
+		copy_template_fixture "${root_dir}"
 		pin_selectors_to_locks <config/project.cfg >config/project.cfg.test
 		previous_snapshot=$(sed -n "s/^DEV_PACKAGE_SNAPSHOT_LOCK='\(.*\)'\$/\1/p" config/lockfile.cfg)
 
@@ -584,10 +582,7 @@ test_scan_image_vulns() {
 
 	(
 		cd "${workdir}"
-		(cd "${root_dir}" && sh scripts/template.sh files) >files.txt
-		tar -C "${root_dir}" -cf fixture.tar -T files.txt
-		tar -xf fixture.tar
-		rm fixture.tar files.txt
+		copy_template_fixture "${root_dir}"
 		rm -rf config/k8s
 		mkdir -p fake-bin scan-tmp
 		# `docker save -o FILE` creates the file; a Trivy `image` run fails when asked to.
@@ -617,6 +612,7 @@ EOF
 		printf '%s\n' "${trivy_line}" | grep -Fq -- '--severity HIGH,CRITICAL' || fail 'image scan should gate on HIGH and CRITICAL findings'
 		printf '%s\n' "${trivy_line}" | grep -Fq -- ':/scan/image.tar:ro' || fail 'image scan should mount only the tarball, read-only'
 		printf '%s\n' "${trivy_line}" | grep -Fq -- '--ignorefile /scan/.trivyignore' || fail 'image scan should read the reviewed ignore file'
+		assert_trivy_run_hardened "${trivy_line}" 'the Trivy image scan'
 		grep -Fq 'image rm kc-secure-template-vuln-scan:local' docker.log || fail 'scan should remove the scan image afterwards'
 		[ -z "$(find scan-tmp -name 'scan-image.*')" ] || fail 'scan should delete the image tarball after a passing scan'
 
@@ -648,10 +644,7 @@ test_scan_cleanup_and_build_args() {
 
 	(
 		cd "${workdir}"
-		(cd "${root_dir}" && sh scripts/template.sh files) >files.txt
-		tar -C "${root_dir}" -cf fixture.tar -T files.txt
-		tar -xf fixture.tar
-		rm fixture.tar files.txt
+		copy_template_fixture "${root_dir}"
 		mkdir -p fake-bin scan-tmp
 		# Stub the Helm render so the scan creates its k8s temp files without a
 		# real Helm container; the cleanup check below needs those files to exist.
@@ -770,10 +763,7 @@ test_optional_k8s_scan_skip() {
 
 	(
 		cd "${workdir}"
-		(cd "${root_dir}" && sh scripts/template.sh files) >files.txt
-		tar -C "${root_dir}" -cf fixture.tar -T files.txt
-		tar -xf fixture.tar
-		rm fixture.tar files.txt
+		copy_template_fixture "${root_dir}"
 		rm -rf config/k8s
 		mkdir -p fake-bin
 		cat >fake-bin/docker <<'EOF'
@@ -807,10 +797,7 @@ test_scan_scanner_arguments() {
 
 	(
 		cd "${workdir}"
-		(cd "${root_dir}" && sh scripts/template.sh files) >files.txt
-		tar -C "${root_dir}" -cf fixture.tar -T files.txt
-		tar -xf fixture.tar
-		rm fixture.tar files.txt
+		copy_template_fixture "${root_dir}"
 		rm -rf config/k8s
 		mkdir -p fake-bin
 		cat >fake-bin/docker <<'EOF'
@@ -838,6 +825,7 @@ EOF
 		# and covers the Terraform under config/infra as well as Dockerfiles.
 		trivy_line=$(grep -F -- "${DEV_SCAN_TRIVY_IMAGE_LOCK} fs " docker.log) || fail 'scan should run the digest-pinned Trivy filesystem scan'
 		printf '%s\n' "${trivy_line}" | grep -Fq -- '--network=none' || fail 'Trivy should run without network access'
+		assert_trivy_run_hardened "${trivy_line}" 'the Trivy filesystem scan'
 		printf '%s\n' "${trivy_line}" | grep -Fq -- '--skip-check-update' || fail 'Trivy should use its bundled checks instead of downloading them'
 		printf '%s\n' "${trivy_line}" | grep -Fq -- ':/workspace:ro' || fail 'Trivy should mount the repository read-only'
 		printf '%s\n' "${trivy_line}" | grep -Fq -- '--misconfig-scanners dockerfile,terraform' || fail 'Trivy should scan Dockerfiles and Terraform'
@@ -922,10 +910,7 @@ EOF
 
 	(
 		cd "${workdir}"
-		(cd "${root_dir}" && sh scripts/template.sh files) >files.txt
-		tar -C "${root_dir}" -cf fixture.tar -T files.txt
-		tar -xf fixture.tar
-		rm fixture.tar files.txt
+		copy_template_fixture "${root_dir}"
 		# The remaining selectors stay digest-pinned, so they need no lookup.
 		pin_selectors_to_locks <config/project.cfg |
 			sed \
@@ -967,6 +952,15 @@ LOCKS
 	rm -rf "${workdir}"
 }
 
+# Every Trivy run in make scan goes through run_trivy, so each one must carry
+# the shared hardening and gating flags. $1 is the docker.log line, $2 names it.
+assert_trivy_run_hardened() {
+	for expected in "--user " '--cap-drop=ALL' '--security-opt=no-new-privileges:true' \
+		"TRIVY_CACHE_DIR=" '--severity HIGH,CRITICAL' '--exit-code 1' '--skip-version-check'; do
+		printf '%s\n' "$1" | grep -Fq -- "${expected}" || fail "$2 should pass ${expected}"
+	done
+}
+
 # make scan checks every image lock in config/lockfile.cfg, not only the ones a
 # scan step happens to run, so an unpinned lock for a tool such as Renovate or
 # Terraform cannot slip through. A blank lock is an opted-out optional image.
@@ -1001,10 +995,7 @@ test_image_locks_pinned() {
 	root_dir=$(pwd)
 	(
 		cd "${workdir}"
-		(cd "${root_dir}" && sh scripts/template.sh files) >files.txt
-		tar -C "${root_dir}" -cf fixture.tar -T files.txt
-		tar -xf fixture.tar
-		rm fixture.tar files.txt
+		copy_template_fixture "${root_dir}"
 		mkdir -p fake-bin
 		cat >fake-bin/docker <<'EOF'
 #!/bin/sh
@@ -1031,10 +1022,7 @@ test_runtime_image_build() {
 
 	(
 		cd "${workdir}"
-		(cd "${root_dir}" && sh scripts/template.sh files) >files.txt
-		tar -C "${root_dir}" -cf fixture.tar -T files.txt
-		tar -xf fixture.tar
-		rm fixture.tar files.txt
+		copy_template_fixture "${root_dir}"
 		mkdir -p fake-bin
 		cat >fake-bin/docker <<'EOF'
 #!/bin/sh
@@ -1061,6 +1049,18 @@ EOF
 		runtime_line=$(grep -F -- '--target runtime' docker.log) || fail 'PROJECT_RUNTIME_IMAGE should build the runtime stage'
 		for expected in "-t example-runtime:local" "RUNTIME_BASE_IMAGE=${DEV_DISTROLESS_STATIC_IMAGE_LOCK}" "RUNTIME_BUILD_IMAGE=${DEV_GO_IMAGE_LOCK}"; do
 			printf '%s\n' "${runtime_line}" | grep -Fq -- "${expected}" || fail "runtime build should pass ${expected}"
+		done
+
+		# A derived Dockerfile set in PROJECT_DOCKERFILE is used for every image
+		# make build creates, as make scan and make dist already do. Both the plain
+		# and the Buildx (DOCKER_BUILD_EXTRA_ARGS) dev build paths are covered.
+		printf '%s\n' '. ./config/project.cfg.runtime' "PROJECT_DOCKERFILE='Custom.Dockerfile'" >config/project.cfg.dockerfile
+		for extra_args in '' '--cache-from type=local,src=/tmp/cache'; do
+			: >docker.log
+			DOCKER_BUILD_EXTRA_ARGS=${extra_args} PATH="${workdir}/fake-bin:${PATH}" sh ./scripts/build.sh config/project.cfg.dockerfile >/dev/null
+			build_lines=$(grep -E '^(build|buildx build) ' docker.log) || fail 'build should run docker build'
+			[ "$(printf '%s\n' "${build_lines}" | wc -l)" -eq 2 ] || fail 'build should build the runtime and dev images'
+			! printf '%s\n' "${build_lines}" | grep -Fvq -- '-f Custom.Dockerfile' || fail "every build should use PROJECT_DOCKERFILE (extra args: '${extra_args}')"
 		done
 
 		# The legacy builder builds every stage before --target, including the
@@ -1231,10 +1231,7 @@ test_workflow_command_overrides() {
 
 	(
 		cd "${workdir}"
-		(cd "${root_dir}" && sh scripts/template.sh files) >files.txt
-		tar -C "${root_dir}" -cf fixture.tar -T files.txt
-		tar -xf fixture.tar
-		rm fixture.tar files.txt
+		copy_template_fixture "${root_dir}"
 		mkdir -p fake-bin
 		# The fake docker logs every call. With FAKE_DOCKER_EXEC=1 it also runs the
 		# final `docker run` argument (the project command) locally, so a failing
@@ -1337,10 +1334,7 @@ test_dist_scanner_arguments() {
 
 	(
 		cd "${workdir}"
-		(cd "${root_dir}" && sh scripts/template.sh files) >files.txt
-		tar -C "${root_dir}" -cf fixture.tar -T files.txt
-		tar -xf fixture.tar
-		rm fixture.tar files.txt
+		copy_template_fixture "${root_dir}"
 		mkdir -p fake-bin
 		# The fake docker logs each call and stands in for the release command by
 		# writing the archive and manifest that the real container would create.
@@ -1410,10 +1404,7 @@ test_k8s_shell_inputs_are_not_executed() {
 
 	(
 		cd "${workdir}"
-		(cd "${root_dir}" && sh scripts/template.sh files) >files.txt
-		tar -C "${root_dir}" -cf fixture.tar -T files.txt
-		tar -xf fixture.tar
-		rm fixture.tar files.txt
+		copy_template_fixture "${root_dir}"
 		mkdir -p fake-bin
 		cat >fake-bin/docker <<'EOF'
 #!/bin/sh
@@ -1528,10 +1519,7 @@ test_k8s_render_file_scan_path() {
 
 	(
 		cd "${workdir}"
-		(cd "${root_dir}" && sh scripts/template.sh files) >files.txt
-		tar -C "${root_dir}" -cf fixture.tar -T files.txt
-		tar -xf fixture.tar
-		rm fixture.tar files.txt
+		copy_template_fixture "${root_dir}"
 		mkdir -p fake-bin
 		cat >fake-bin/docker <<'EOF'
 #!/bin/sh
@@ -1629,6 +1617,10 @@ EOF
 			sh ./scripts/scan.sh config/project.cfg.test >${TMPDIR}/template-scan-render-dir.txt
 		grep -F -- '/tmp/k8s-scan-manifest.' docker.log || fail 'scan should stage the rendered Kubernetes manifest into the mounted temp directory'
 		grep -F -- '/tmp/k8s-scan-manifest.' docker.log | grep -F -- 'custom-release.yaml' >/dev/null || fail 'scan should pass the rendered Kubernetes manifest basename to Trivy'
+		config_line=$(grep -F -- "${DEV_SCAN_TRIVY_IMAGE_LOCK} config " docker.log) || fail 'scan should run the Trivy config scan on the rendered manifest'
+		printf '%s\n' "${config_line}" | grep -Fq -- '--network=none' || fail 'the Trivy config scan should run without network access'
+		printf '%s\n' "${config_line}" | grep -Fq -- '--skip-check-update' || fail 'the Trivy config scan should use its bundled checks'
+		assert_trivy_run_hardened "${config_line}" 'the Trivy config scan'
 		! grep -F -- '/workspace/out/k8s/rendered' docker.log >/dev/null 2>&1 || fail 'scan should not assume the render directory is mounted inside the scanner container'
 		: >docker.log
 		absolute_render_dir=$(mktemp -d "${workdir}/external-render.XXXXXX")
@@ -1655,10 +1647,7 @@ test_k8s_test_local_uses_kubeconfig_and_server_dry_run() {
 
 	(
 		cd "${workdir}"
-		(cd "${root_dir}" && sh scripts/template.sh files) >files.txt
-		tar -C "${root_dir}" -cf fixture.tar -T files.txt
-		tar -xf fixture.tar
-		rm fixture.tar files.txt
+		copy_template_fixture "${root_dir}"
 		mkdir -p fake-bin fake-kubeconfig config/k8s .tmp/k8s/rendered scripts
 		cat >fake-bin/docker <<'EOF'
 #!/bin/sh
@@ -1990,9 +1979,7 @@ test_infra_preserves_lock_and_forwards_token() {
 	root_dir=$(pwd)
 	(
 		cd "${workdir}"
-		(cd "${root_dir}" && sh scripts/template.sh files) >files.txt
-		tar -C "${root_dir}" -cf fixture.tar -T files.txt
-		tar -xf fixture.tar
+		copy_template_fixture "${root_dir}"
 		mkdir -p fake-bin
 		cat >fake-bin/docker <<'EOF'
 #!/bin/sh
@@ -2094,7 +2081,8 @@ src)
 	printf '%s\n' "Project config: ${PROJECT_CFG_FILE}"
 	printf '%s\n' "Lint command: ${project_lint_command}"
 	printf '%s\n' "Test command: ${project_test_command}"
-	printf '%s\n' 'Results: lint passed, tests passed'
+	# Name the commands, not "tests": the default test command also builds src.
+	printf '%s\n' 'Results: lint command passed, test command passed'
 	;;
 template | smoke | _regression)
 	# All destructive fixtures and generated outputs live in a disposable copy.
