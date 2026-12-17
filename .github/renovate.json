@@ -5,7 +5,8 @@
     "Routine updates are created on Mondays (UTC); vulnerability-fix PRs skip the schedule and cooldown.",
     "prCreation not-pending holds each routine PR until its 7-day stability check passes, because strict filtering cannot hold back digest-only refreshes.",
     "PR titles and commits follow docs/gitops-conventions.md: [deps] <scope>: <summary>; each package rule sets its scope.",
-    "Every Renovate PR auto-merges through GitHub native auto-merge once the ruleset's required checks (test-code, test-repo, scan-repo) pass; a failing check leaves the PR open for review."
+    "Every Renovate PR auto-merges through GitHub native auto-merge once the ruleset's required checks (test-code, test-repo, scan-repo) pass; a failing check leaves the PR open for review.",
+    "Major version updates are the exception: they can change CLI flags, defaults, or output formats in ways the required checks do not exercise, so they wait for a human review."
   ],
   "extends": [
     "config:recommended",
@@ -135,6 +136,13 @@
       "internalChecksFilter": "strict",
       "prCreation": "not-pending",
       "commitMessagePrefix": "[deps] go:"
+    },
+    {
+      "description": "Never auto-merge major version updates: a new major can change scanner commands, flags, or defaults without failing a required check (for example betterleaks v2 renamed `dir` to `fs`, which only the non-Git fallback uses)",
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "automerge": false
     }
   ]
 }
