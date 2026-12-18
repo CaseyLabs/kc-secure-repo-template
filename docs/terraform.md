@@ -72,6 +72,9 @@ Repository hardening defaults:
   `scan-repo` GitHub Actions checks before merge
 - the release tag ruleset protects `refs/tags/v*` tags from deletion or
   retagging
+- neither ruleset has a bypass actor by default; set
+  `ruleset_admin_bypass = true` to let repository admins bypass both (for
+  example, to fix a mistaken release tag)
 - the release workflow also verifies that a tag points at default-branch history
   before publishing artifacts
 - `archive_on_destroy` defaults to `true`, so a Terraform destroy archives the
@@ -91,6 +94,18 @@ Before `APPLY=true make infra`:
 
 ```sh
 export GITHUB_TOKEN=replace-with-a-real-token
+```
+
+For an existing repository whose rulesets were created outside Terraform:
+
+- import them before the first apply, or apply creates duplicates
+- the import ID is `<repository>:<ruleset id>`; list IDs with
+  `gh api repos/OWNER/REPO/rulesets`
+- match `ruleset_admin_bypass` to the live bypass list, then review the plan
+
+```sh
+terraform import github_repository_ruleset.default_branch REPO:BRANCH_RULESET_ID
+terraform import github_repository_ruleset.release_tags REPO:TAG_RULESET_ID
 ```
 
 For organization or GitHub Enterprise repositories:
@@ -119,8 +134,8 @@ Team, and Enterprise Cloud; verify the derived repository's plan and visibility.
 If CodeQL is enabled, add its actual per-language check names to
 `required_status_checks` after they have appeared on a pull request. The
 template cannot require CodeQL by default because derived repositories may
-not enable it or may analyze different languages. Review and remove any
-administrator bypass actor if the checks must apply to administrators too.
+not enable it or may analyze different languages. Keep
+`ruleset_admin_bypass = false` if the checks must apply to administrators too.
 Enable immutable releases in GitHub settings before the next publication;
 the setting protects published assets and their associated tags, while the
 tag ruleset protects `v*` refs before publication.
