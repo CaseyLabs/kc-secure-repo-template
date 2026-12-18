@@ -18,6 +18,8 @@ Renovate is configured in `.github/renovate.json` and runs through
     bump, so Debian security rebuilds still reach the image
   - tag changes stay in `config/project.cfg`; a packageRule disables tag updates
     on lockfile lines
+  - every lock reads `name:tag@sha256:...` whatever the registry (an untagged
+    selector locks as `:latest`), so the digest rule can match each one
 - `config/infra/.terraform.lock.hcl`
   - Renovate's `terraform` manager rewrites provider hashes in the same PR as
     the provider bump, so `-lockfile=readonly` validation keeps passing

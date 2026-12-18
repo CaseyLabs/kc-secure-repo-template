@@ -15,6 +15,30 @@ require_pinned_lock() {
 	}
 }
 
+# Return non-zero unless every non-empty `*_IMAGE_LOCK` in lock file $1 is
+# digest-pinned, naming each offender. make scan runs this up front, so a lock
+# for a tool that no scan step runs (Renovate, Terraform, kubectl, ...) is
+# checked too. A blank lock means an optional image is turned off, so it passes.
+# DEV_PACKAGE_SNAPSHOT_LOCK is a timestamp, not an image, so it is not checked.
+check_image_locks_pinned() {
+	[ -f "$1" ] || {
+		printf 'missing image lock file %s; run make update\n' "$1" >&2
+		return 1
+	}
+	locks_ok=true
+	# Each line reads NAME='value', as written by scripts/update.sh.
+	image_locks=$(sed -n "s/^\([A-Z0-9_]*_IMAGE_LOCK\)='\(.*\)'\$/\1 \2/p" "$1")
+	while read -r lock_name lock_value; do
+		[ -n "${lock_name}" ] && [ -n "${lock_value}" ] || continue
+		is_digest_pinned "${lock_value}" && continue
+		printf '%s must be pinned by digest in %s; run make update\n' "${lock_name}" "$1" >&2
+		locks_ok=false
+	done <<EOF
+${image_locks}
+EOF
+	[ "${locks_ok}" = true ]
+}
+
 # Exit unless both runtime locks are digest-pinned when Dockerfile target $1 is
 # not dev; $2 says what needs them. Any target but dev may build on the runtime
 # stages, including a derived stage `FROM runtime`, so none may fall back to the
