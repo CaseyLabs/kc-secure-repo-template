@@ -16,6 +16,10 @@ release_tag_patterns = [
   "refs/tags/v*",
 ]
 
+# Let repository admins bypass both rulesets (off by default). Enable only when
+# a maintainer needs an escape hatch, such as fixing a mistaken release tag.
+# ruleset_admin_bypass = true
+
 # Team profile (opt in only after assigning real CODEOWNERS and confirming
 # the plan supports these branch rules). Do not enable for a solo maintainer.
 # required_approving_review_count = 1
