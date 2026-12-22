@@ -1010,6 +1010,13 @@ test_image_locks_pinned() {
 		"DEV_BASE_IMAGE_LOCK='debian:trixie-slim@${digest}'" \
 		"DEV_K8S_HELM_IMAGE_LOCK=''" >"${lockfile}"
 	check_image_locks_pinned "${lockfile}" 2>${TMPDIR}/image-locks.txt || fail 'pinned and blank image locks should pass'
+	for assignment in 'tool:latest' '"tool:latest"' "'tool:latest' # comment" "'broken"; do
+		printf 'DEV_EXTRA_IMAGE_LOCK=%s\n' "${assignment}" >"${lockfile}"
+		if check_image_locks_pinned "${lockfile}" 2>"${TMPDIR}/image-locks.txt"; then
+			fail 'noncanonical image locks must not escape validation'
+		fi
+	done
+
 
 	printf '%s\n' \
 		"DEV_BASE_IMAGE_LOCK='debian:trixie-slim@${digest}'" \

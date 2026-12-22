@@ -26,16 +26,27 @@ check_image_locks_pinned() {
 		return 1
 	}
 	locks_ok=true
-	# Each line reads NAME='value', as written by scripts/update.sh.
-	image_locks=$(sed -n "s/^\([A-Z0-9_]*_IMAGE_LOCK\)='\(.*\)'\$/\1 \2/p" "$1")
-	while read -r lock_name lock_value; do
-		[ -n "${lock_name}" ] && [ -n "${lock_value}" ] || continue
+	# Check the generated assignment syntax before extracting values. Filtering
+	# only matching assignments would silently skip edited, unpinned locks.
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in
+		'' | '#'* ) continue ;;
+		*_IMAGE_LOCK*) ;;
+		*) continue ;;
+		esac
+		if ! printf '%s\n' "$line" | grep -Eq "^[A-Z0-9_]+_IMAGE_LOCK='[^']*'$"; then
+			printf 'invalid image lock assignment in %s; run make update\n' "$1" >&2
+			locks_ok=false
+			continue
+		fi
+		lock_name=${line%%=*}
+		lock_value=${line#*=\'}
+		lock_value=${lock_value%\'}
+		[ -n "$lock_value" ] || continue
 		is_digest_pinned "${lock_value}" && continue
 		printf '%s must be pinned by digest in %s; run make update\n' "${lock_name}" "$1" >&2
 		locks_ok=false
-	done <<EOF
-${image_locks}
-EOF
+	done <"$1"
 	[ "${locks_ok}" = true ]
 }
 
