@@ -152,6 +152,14 @@ cat >"${test_dir}/bin/gh" <<'EOF'
 #!/bin/sh
 case "$1 $2" in
 'release list') printf '%s\n' '[{"tagName":"v2.0.0","isDraft":false,"isPrerelease":false,"publishedAt":"2026-12-01T00:00:00Z"},{"tagName":"v1.0.0","isDraft":false,"isPrerelease":false,"publishedAt":"2026-01-01T00:00:00Z"}]' ;;
+'release view')
+	case "${FAIL_STAGE:-}:$3" in
+	metadata:v2.0.0) exit 1 ;;
+	missing:v2.0.0) echo '{"assets":[]}' ;;
+	*:v1.0.0) echo '{"assets":[{"name":"template.spdx.json"}]}' ;;
+	*) echo '{"assets":[{"name":"template.cdx.json"},{"name":"template.spdx.json"}]}' ;;
+	esac
+	;;
 'release download')
 	tag=$3
 	shift 3
@@ -162,6 +170,7 @@ case "$1 $2" in
 		esac
 		shift
 	done
+	[ "${FAIL_STAGE:-}" = download ] && [ "$pattern" = template.cdx.json ] && exit 1
 	# v1.0.0 predates the CycloneDX SBOM.
 	[ "${tag}" = v1.0.0 ] && [ "${pattern}" = template.cdx.json ] && exit 1
 	: >"${dir}/${pattern}"
@@ -183,4 +192,14 @@ grep -Fq 'sbom:/evidence/template.spdx.json' "${test_dir}/docker.log" || fail 'r
 [ "$(grep -c 'sbom:' "${test_dir}/docker.log")" -eq 2 ] || fail 'reassessment should scan exactly one SBOM per release'
 grep -Fq 'v1.0.0 has no CycloneDX SBOM' "${test_dir}/reassess-sbom-stderr" || fail 'the SPDX fallback should warn that GitHub Action advisories are not matched'
 ! grep -Fq 'v2.0.0 has no CycloneDX SBOM' "${test_dir}/reassess-sbom-stderr" || fail 'a release with a CycloneDX SBOM should not warn'
+for stage in metadata missing download; do
+	: >"${test_dir}/docker.log"
+	if PATH="${test_dir}/bin:${PATH}" GITHUB_REPOSITORY=example/repo GH_TOKEN=test-token DOCKER_LOG="${test_dir}/docker.log" \
+		FAIL_STAGE="$stage" REASSESS_OUTPUT_DIR="${test_dir}/reassessment-sboms" \
+		sh scripts/reassess-releases.sh >/dev/null 2>&1; then
+		fail "reassessment should fail on $stage errors"
+	fi
+	! grep -Fq '/v2.0.0:/evidence' "${test_dir}/docker.log" || fail 'failed release must not be scanned with fallback or stale evidence'
+	grep -Fq '/v1.0.0:/evidence' "${test_dir}/docker.log" || fail 'remaining releases should still be scanned'
+done
 printf 'release policy and archive validation checks passed\n'

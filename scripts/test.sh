@@ -1399,6 +1399,10 @@ EOF
 		cmp -s default-analysis.md dist/SECURITY-ANALYSIS.md || fail 'PROJECT_SCAN_IMAGE_VULNS=false should not change SECURITY-ANALYSIS.md'
 		cmp -s default-sums.txt dist/SHA256SUMS || fail 'PROJECT_SCAN_IMAGE_VULNS=false should not change SHA256SUMS'
 
+		PATH="${workdir}/fake-bin:${PATH}" ENABLE_GRYPE=false sh ./scripts/dist.sh config/project.cfg.image >/dev/null
+		grep -Fq 'Vulnerability scan: skipped' dist/SECURITY-ANALYSIS.md || fail 'report must identify skipped scan'
+		! grep -Fiq 'scanned by grype' dist/SECURITY-ANALYSIS.md || fail 'report must not claim a skipped scan ran'
+
 		# On: dist builds the runtime target with the pinned locks, scans it with
 		# the same hardened Trivy run as make scan, and records the result.
 		printf '%s\n' 'PROJECT_SCAN_IMAGE_VULNS=true' >>config/project.cfg.image

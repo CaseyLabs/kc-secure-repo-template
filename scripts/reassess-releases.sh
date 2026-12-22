@@ -31,15 +31,24 @@ while IFS= read -r tag; do
 	# advisories (the purl loses the github-action package type). Releases made
 	# before make dist wrote it only have the SPDX SBOM; scan that and say what
 	# it cannot cover, rather than skip the release.
-	sbom=template.cdx.json
-	if ! gh release download "${tag}" --repo "${repo}" --pattern "${sbom}" --dir "${release_dir}" --clobber 2>/dev/null; then
-		sbom=template.spdx.json
-		if ! gh release download "${tag}" --repo "${repo}" --pattern "${sbom}" --dir "${release_dir}" --clobber; then
-			printf 'missing retained SBOM for %s\n' "${tag}" >&2
-			failed=true
-			continue
-		fi
-		printf 'warning: %s has no CycloneDX SBOM; scanning its SPDX SBOM, which cannot match GitHub Action advisories\n' "${tag}" >&2
+	# Only confirmed absence permits reduced coverage. A failed metadata
+	# request or download must never downgrade a current release to SPDX.
+	if ! gh release view "$tag" --repo "$repo" --json assets >"$scanner_tmp/assets.json" ||
+		! sbom=$(jq -er '[.assets[].name] |
+			if index("template.cdx.json") then "template.cdx.json"
+			elif index("template.spdx.json") then "template.spdx.json"
+			else error("missing retained SBOM") end' "$scanner_tmp/assets.json"); then
+		printf 'cannot select retained SBOM for %s\n' "$tag" >&2
+		failed=true
+		continue
+	fi
+	if ! gh release download "$tag" --repo "$repo" --pattern "$sbom" --dir "$release_dir" --clobber; then
+		printf 'failed to download %s for %s\n' "$sbom" "$tag" >&2
+		failed=true
+		continue
+	fi
+	if [ "$sbom" = template.spdx.json ]; then
+		printf 'warning: %s has no CycloneDX SBOM; scanning its SPDX SBOM, which cannot match GitHub Action advisories\n' "$tag" >&2
 	fi
 	# The scanner runs nonroot, so give its database and scratch files a
 	# writable mount instead of relying on the image's root-owned /tmp.

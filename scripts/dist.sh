@@ -217,12 +217,12 @@ run_identity=${GITHUB_RUN_ID:-local}
 	printf '## Controls\n\n'
 	printf -- '- Checksums: `%s/SHA256SUMS` covers the published release assets generated before the checksum file.\n' "${release_dir}"
 	if [ "${enable_sbom}" = 'true' ]; then
-		printf -- '- SBOM: `%s/template.spdx.json` (SPDX) and `%s/template.cdx.json` (CycloneDX, scanned by grype)\n' "${release_dir}" "${release_dir}"
+		printf -- '- SBOM: `%s/template.spdx.json` (SPDX) and `%s/template.cdx.json` (CycloneDX)\n' "${release_dir}" "${release_dir}"
 	else
 		printf -- '- SBOM: skipped.\n'
 	fi
 	if [ "${enable_grype}" = 'true' ]; then
-		printf -- '- Vulnerability scan: `%s/grype-report.txt`, fail on `%s`.\n' "${release_dir}" "${grype_fail_on}"
+		printf -- '- Vulnerability scan: `%s/grype-report.txt` (CycloneDX scanned by grype), fail on `%s`.\n' "${release_dir}" "${grype_fail_on}"
 	else
 		printf -- '- Vulnerability scan: skipped.\n'
 	fi
