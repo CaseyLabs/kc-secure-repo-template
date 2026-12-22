@@ -87,7 +87,7 @@ build_project_image() {
 # but true/false exits, so a typo such as TRUE or 1 cannot silently leave this
 # security check off. The target defaults to the distroless runtime stage; the
 # dev image carries toolchains on purpose, so it is not a sensible target. A
-# per-project tag keeps two checkouts on one Docker host from scanning each
+# per-invocation tag keeps two checkouts on one Docker host from scanning each
 # other's image; cleanup_image_scan removes it again.
 load_image_scan_settings() {
 	scan_image_vulns=${PROJECT_SCAN_IMAGE_VULNS-false}
@@ -99,7 +99,7 @@ load_image_scan_settings() {
 		;;
 	esac
 	scan_image_target=${PROJECT_SCAN_IMAGE_TARGET:-runtime}
-	scan_image_tag="${PROJECT_NAME:-kc-secure-template}-vuln-scan:local"
+	scan_image_tag=''
 	scan_image_built=false
 	scan_image_tar=''
 }
@@ -153,10 +153,13 @@ run_trivy() {
 # `set -e` does not apply. Callers check the target's runtime locks first
 # (require_runtime_locks) and run cleanup_image_scan on exit.
 scan_project_image_vulns() {
+	# Reserve a random suffix before building so even identical project names
+	# on a shared Docker daemon have separate build, save and cleanup targets.
+	scan_image_tar=$(mktemp "${docker_tmpdir}/scan-image.XXXXXXXXXXXX") || return 1
+	scan_image_tag="${PROJECT_NAME:-kc-secure-template}-vuln-scan:${scan_image_tar##*/}"
 	# Set before the build so cleanup also removes a partly built image.
 	scan_image_built=true
 	build_project_image "$1" "${scan_image_target}" "${scan_image_tag}" >&2 || return 1
-	scan_image_tar=$(mktemp "${docker_tmpdir}/scan-image.XXXXXX") || return 1
 	docker save -o "${scan_image_tar}" "${scan_image_tag}" >&2 || return 1
 	# Unlike the other scanners, Trivy needs network access here to fetch its
 	# vulnerability database. So it gets only the tarball and the reviewed ignore

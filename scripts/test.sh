@@ -613,14 +613,20 @@ EOF
 		printf '%s\n' "${trivy_line}" | grep -Fq -- ':/scan/image.tar:ro' || fail 'image scan should mount only the tarball, read-only'
 		printf '%s\n' "${trivy_line}" | grep -Fq -- '--ignorefile /scan/.trivyignore' || fail 'image scan should read the reviewed ignore file'
 		assert_trivy_run_hardened "${trivy_line}" 'the Trivy image scan'
-		grep -Fq 'image rm kc-secure-template-vuln-scan:local' docker.log || fail 'scan should remove the scan image afterwards'
+		scan_tag=$(awk '/^save -o / {print $NF}' docker.log)
+		case "$scan_tag" in kc-secure-template-vuln-scan:scan-image.?*) ;; *) fail 'expected an invocation-specific image tag' ;; esac
+		grep -Fxq "image rm $scan_tag" docker.log || fail 'scan should remove the scan image afterwards'
 		[ -z "$(find scan-tmp -name 'scan-image.*')" ] || fail 'scan should delete the image tarball after a passing scan'
 
+		first_tag=$scan_tag
 		# Trivy failing fails the scan and still deletes the tarball.
 		rm -f docker.log
 		if PATH="${workdir}/fake-bin:${PATH}" DOCKER_TMPDIR="${workdir}/scan-tmp" FAKE_TRIVY_IMAGE_FAIL=1 sh ./scripts/scan.sh config/project.cfg.test >${TMPDIR}/template-scan-image-fail.txt 2>&1; then
 			fail 'scan should fail when the image vulnerability scan fails'
 		fi
+		second_tag=$(awk '/^save -o / {print $NF}' docker.log)
+		[ "$first_tag" != "$second_tag" ] || fail 'scan invocations must use different tags'
+		grep -Fxq "image rm $second_tag" docker.log || fail 'cleanup should remove the failed scan image'
 		# The failure must come from Trivy itself, after the tarball was saved.
 		grep -Fq 'save -o ' docker.log || fail 'failing scan should have saved the image tarball'
 		tail -n 2 docker.log | grep -Fq ' image --input ' || fail 'failing scan should stop at the Trivy image scan'
@@ -734,7 +740,7 @@ EOF
 		PATH="${workdir}/fake-bin:${PATH}" DOCKER_TMPDIR="${workdir}/scan-tmp" sh ./scripts/scan.sh config/project.cfg.test >${TMPDIR}/template-scan-dev-blank.txt 2>&1 || fail 'scan should build the dev target without runtime locks'
 		# Both locks are blank by now. A blank lock is omitted, not passed empty: an
 		# empty --build-arg would override an `ARG X=default` and leave a blank FROM.
-		! grep -F -- '-t kc-secure-template-vuln-scan:local' docker.log | tail -n 1 | grep -Fq -- 'RUNTIME_' || fail 'blank locks should be omitted from the dev scan build'
+		! grep -F -- '-t kc-secure-template-vuln-scan:scan-image.' docker.log | tail -n 1 | grep -Fq -- 'RUNTIME_' || fail 'blank locks should be omitted from the dev scan build'
 
 		# The main project image build gets the same pinned RUNTIME_* args, so a
 		# derived PROJECT_BUILD_TARGET never builds from the mutable default tags.
@@ -1404,7 +1410,9 @@ EOF
 		grep -Fq -- '- `dist/image-vuln-report.txt`' dist/SECURITY-ANALYSIS.md || fail 'the image report should be listed as a release asset'
 		grep -Fq -- "- Image vulnerability scan: \`dist/image-vuln-report.txt\`, target \`runtime\`, Trivy \`${DEV_SCAN_TRIVY_IMAGE_LOCK}\`, severity \`HIGH,CRITICAL\`, outcome \`passed\`." dist/SECURITY-ANALYSIS.md || fail 'SECURITY-ANALYSIS.md should record the image scan target, Trivy image, threshold and outcome'
 		grep -Fq 'fake trivy image report' dist/SECURITY-ANALYSIS.md || fail 'SECURITY-ANALYSIS.md should include the image report'
-		grep -Fq 'image rm kc-secure-template-vuln-scan:local' docker.log || fail 'dist should remove the scan image afterwards'
+		scan_tag=$(awk '/^save -o / {print $NF}' docker.log)
+		case "$scan_tag" in kc-secure-template-vuln-scan:scan-image.?*) ;; *) fail 'expected an invocation-specific image tag' ;; esac
+		grep -Fxq "image rm $scan_tag" docker.log || fail 'dist should remove the scan image afterwards'
 		[ -z "$(find scan-tmp -name 'scan-image.*')" ] || fail 'dist should delete the image tarball after a passing scan'
 
 		# A finding fails make dist, before any release evidence is written, and
@@ -1415,7 +1423,9 @@ EOF
 		fi
 		grep -Fq 'image vulnerability scan failed' dist.txt || fail 'dist should say the image scan failed'
 		[ ! -e dist/SECURITY-ANALYSIS.md ] || fail 'a failed image scan should leave no release evidence'
-		grep -Fq 'image rm kc-secure-template-vuln-scan:local' docker.log || fail 'dist should remove the scan image after a failed scan'
+		scan_tag=$(awk '/^save -o / {print $NF}' docker.log)
+		case "$scan_tag" in kc-secure-template-vuln-scan:scan-image.?*) ;; *) fail 'expected an invocation-specific image tag' ;; esac
+		grep -Fxq "image rm $scan_tag" docker.log || fail 'dist should remove the scan image after a failed scan'
 		[ -z "$(find scan-tmp -name 'scan-image.*')" ] || fail 'dist should delete the image tarball after a failed scan'
 
 		# Unknown toggle values are rejected before any docker call.
