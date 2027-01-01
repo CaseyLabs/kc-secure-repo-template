@@ -26,7 +26,10 @@ same bytes when inputs match.
   evidence.
 - `dist/SHA256SUMS`: checksums for every other published asset, including the archive.
 - `dist/ARCHIVE-SHA256SUMS`: direct checksum for the template archive.
-- `dist/template.spdx.json`: SBOM output when `ENABLE_SBOM=true`.
+- `dist/template.spdx.json`: SPDX SBOM when `ENABLE_SBOM=true`.
+- `dist/template.cdx.json`: CycloneDX SBOM of the same archive when
+  `ENABLE_SBOM=true`; grype scans this one, because from SPDX it cannot match
+  GitHub Action advisories. The weekly reassessment also prefers CycloneDX.
 - `dist/grype-report.txt`: vulnerability scan output when `ENABLE_GRYPE=true`.
 - `dist/image-vuln-report.txt`: Trivy scan of the built runtime image when
   `PROJECT_SCAN_IMAGE_VULNS=true`; a HIGH or CRITICAL finding fails `make dist`.
@@ -149,6 +152,14 @@ exceptions block publication. Remove a release-specific exception after use.
 It downloads their retained SBOMs and uses the pinned Grype image with current
 vulnerability data. It does not rebuild or change published bytes. A release-list
 error, missing SBOM, scanner error, or critical finding fails the read-only workflow.
+
+When CycloneDX is absent, reassessment checks the release's `SHA256SUMS`.
+It accepts a legacy SPDX SBOM only if the manifest lists exactly one SPDX
+entry, lists no CycloneDX entry, and the downloaded SPDX file matches its digest.
+It warns that this scan cannot match GitHub Action advisories. Missing or
+malformed checksums, a missing declared CycloneDX file, or a download failure
+fail reassessment for that release. The workflow still checks the remaining tags.
+
 Reports for scanned tags are retained in an Actions artifact under the
 repository's configured artifact-retention period. Triage findings using the
 incident procedure above. The reassessment workflow is read-only; it does not
