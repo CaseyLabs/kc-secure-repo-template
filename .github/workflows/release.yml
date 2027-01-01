@@ -209,7 +209,7 @@ jobs:
           sha256sum -c dist/ARCHIVE-SHA256SUMS
 
           release_assets=
-          for asset in dist/kc-secure-repo-template.tar.gz dist/ARCHIVE-SHA256SUMS dist/SECURITY-ANALYSIS.md dist/SHA256SUMS dist/template-manifest.txt dist/template.spdx.json dist/grype-report.txt; do
+          for asset in dist/kc-secure-repo-template.tar.gz dist/ARCHIVE-SHA256SUMS dist/SECURITY-ANALYSIS.md dist/SHA256SUMS dist/template-manifest.txt dist/template.spdx.json dist/grype-report.txt dist/image-vuln-report.txt; do
             if [ -f "${asset}" ]; then
               release_assets="${release_assets} ${asset}"
             fi

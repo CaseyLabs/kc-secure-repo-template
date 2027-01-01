@@ -28,6 +28,8 @@ same bytes when inputs match.
 - `dist/ARCHIVE-SHA256SUMS`: direct checksum for the template archive.
 - `dist/template.spdx.json`: SBOM output when `ENABLE_SBOM=true`.
 - `dist/grype-report.txt`: vulnerability scan output when `ENABLE_GRYPE=true`.
+- `dist/image-vuln-report.txt`: Trivy scan of the built runtime image when
+  `PROJECT_SCAN_IMAGE_VULNS=true`; a HIGH or CRITICAL finding fails `make dist`.
 - `dist/template-manifest.txt`: generated manifest of template files.
 
 The security summary records the archive digest, source commit, Actions run,

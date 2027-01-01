@@ -81,6 +81,9 @@ EOF
 chmod +x "${test_dir}/packaging-bin/docker"
 (
 	cd "${test_dir}/packaging"
+	# This stub only packages the archive. Keep the image scan out of this
+	# disposable copy even when the source project enables it.
+	printf '%s\n' 'PROJECT_SCAN_IMAGE_VULNS=false' >>config/project.cfg
 	for evidence_dir in dist ./dist custom-evidence; do
 		PATH="${test_dir}/packaging-bin:${PATH}" ENABLE_SBOM=false ENABLE_GRYPE=false \
 			RELEASE_INTEGRITY_DIST_DIR=${evidence_dir} make dist >/dev/null || exit 1
