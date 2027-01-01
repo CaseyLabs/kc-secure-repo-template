@@ -817,6 +817,10 @@ EOF
 		printf '%s\n' 'unset PROJECT_SCAN_IMAGE_VULNS' >>config/project.cfg.test
 		. ./config/lockfile.cfg
 
+		# Exercise the v2 CLI with a freshly generated lock, entirely offline.
+		pin_selectors_to_locks <config/project.cfg.test >config/project.cfg.pinned
+		sh scripts/update.sh config/project.cfg.pinned >/dev/null
+
 		# Without Git metadata the secret scan falls back to a plain filesystem
 		# scan: betterleaks v2 calls it `fs` (v1 and gitleaks called it `dir`).
 		PATH="${workdir}/fake-bin:${PATH}" sh ./scripts/scan.sh config/project.cfg.test >${TMPDIR}/template-scan-args.txt
@@ -895,6 +899,18 @@ EOF
 		grep -Fq 'requires BuildKit' ${TMPDIR}/template-scan-args-legacy-builder.txt || fail 'scan should explain why DOCKER_BUILDKIT=0 is refused'
 		[ ! -s docker.log ] || fail 'scan should refuse DOCKER_BUILDKIT=0 before calling docker'
 
+		# A compliant root file must never mask violations in the selected file.
+		printf '%s\n' '. ./config/project.cfg.test' 'PROJECT_DOCKERFILE=Custom.Dockerfile' >config/project.cfg.custom
+		printf '%s\n' 'FROM debian AS dev' 'ENV GOTOOLCHAIN=local' >Custom.Dockerfile
+		PATH="${workdir}/fake-bin:${PATH}" sh scripts/scan.sh config/project.cfg.custom >/dev/null
+		for stage in dev runtime; do
+			printf 'FROM debian AS %s\n' "${stage}" >Custom.Dockerfile
+			if PATH="${workdir}/fake-bin:${PATH}" sh scripts/scan.sh config/project.cfg.custom >policy.log 2>&1; then
+				fail "scan accepted an unsafe custom ${stage} stage"
+			fi
+			grep -Fq "${stage} stage in Custom.Dockerfile must" policy.log || fail "wrong failure for custom ${stage}"
+		done
+
 		# With Git metadata the scan covers history through the git subcommand.
 		git init -q .
 		git -c user.name=fixture -c user.email=fixture@example.invalid commit -q --allow-empty -m "[test] fixture: init"
@@ -912,6 +928,19 @@ EOF
 		PATH="${workdir}/fake-bin:${PATH}" sh ./scripts/scan.sh config/project.cfg.test >${TMPDIR}/template-scan-args-legacy.txt
 		grep -Fq -- "${legacy_image} git /repo" docker.log || fail 'scan should fall back to the legacy DEV_SCAN_GITLEAKS_IMAGE_LOCK'
 		grep -F -- "${legacy_image}" docker.log | grep -Fq -- '--validate=' && fail 'scan should not pass betterleaks v2 flags to gitleaks'
+
+		# Regenerate from the legacy selector alone, then exercise both CLI modes.
+		pin_selectors_to_locks <config/project.cfg.test |
+			sed "s#^DEV_SCAN_BETTERLEAKS_IMAGE=.*#DEV_SCAN_GITLEAKS_IMAGE='${legacy_image}'#" >config/project.cfg.legacy
+		sh scripts/update.sh config/project.cfg.legacy >/dev/null
+		for command in git dir; do
+			[ "${command}" = git ] || mv .git git-metadata
+			: >docker.log
+			PATH="${workdir}/fake-bin:${PATH}" sh scripts/scan.sh config/project.cfg.legacy >/dev/null
+			grep -Fq -- "${legacy_image} ${command} /repo" docker.log || fail "updated Gitleaks should use ${command}"
+			grep -F -- "${legacy_image}" docker.log | grep -Eq -- '--(validate|analyze)' && fail 'updated Gitleaks received v2 flags'
+		done
+		mv git-metadata .git
 
 		# An unpinned legacy lock is reported under the variable that is set.
 		sed -e "s#^DEV_SCAN_GITLEAKS_IMAGE_LOCK=.*#DEV_SCAN_GITLEAKS_IMAGE_LOCK='ghcr.io/example/legacy-secret-scanner:v1'#" config/lockfile.cfg >config/lockfile.cfg.new
@@ -1145,12 +1174,12 @@ EOF
 # The dev image must keep GOTOOLCHAIN=local itself rather than rely on the
 # upstream golang image setting it, so removing the ENV line is caught statically.
 test_dev_image_policy() {
-	check_dev_image_policy Dockerfile || fail 'dev policy should accept the shipped Dockerfile'
+	check_dev_image_policy Dockerfile || fail 'dev policy should accept the fixture Dockerfile'
 	assert_runtime_policy_rejects 'a dev stage without GOTOOLCHAIN=local' \
 		"sed -i '/^ENV GOTOOLCHAIN=local\$/d' Dockerfile" \
 		'dev stage in Dockerfile must set ENV GOTOOLCHAIN=local' check_dev_image_policy
 	assert_runtime_policy_rejects 'a dev stage that later resets GOTOOLCHAIN' \
-		"sed -i 's#^USER app:app\$#ENV GOTOOLCHAIN=auto\\n&#' Dockerfile" \
+		"sed -i 's#^USER 65532:65532\$#ENV GOTOOLCHAIN=auto\\n&#' Dockerfile" \
 		'dev stage in Dockerfile must set ENV GOTOOLCHAIN=local' check_dev_image_policy
 	# The ENV in runtime-build must not count for the dev stage.
 	fixture_dir=$(mktemp -d)
@@ -1166,25 +1195,70 @@ test_dev_image_policy() {
 	rm -rf "${fixture_dir}"
 }
 
-# Needs a real Docker daemon and the already-built dev image, so it runs from
-# template mode rather than the Docker-free `_regression` fixtures.
-test_dev_image_rejects_newer_go_toolchain() {
-	# Raise the `go` line far past any real release. With Go's default
-	# GOTOOLCHAIN=auto, `go` would try to download that toolchain (bypassing the
-	# DEV_GO_IMAGE_LOCK digest); with GOTOOLCHAIN=local it must refuse and say so.
-	cp src/go.mod "${TMPDIR}/go.mod.orig"
-	sed 's/^go [0-9.]*$/go 1.999/' "${TMPDIR}/go.mod.orig" >src/go.mod
-	grep -qx 'go 1.999' src/go.mod || fail 'fixture should raise the go line in src/go.mod'
-	if make test TEST_MODE=src >"${TMPDIR}/template-gotoolchain.txt" 2>&1; then
-		fail 'make test should fail when src/go.mod is ahead of DEV_GO_IMAGE_LOCK'
-	fi
-	# This is Go's own error text for a go.mod newer than the local toolchain.
-	grep -Eq 'go\.mod requires go >= 1\.999 \(running go [^;]*; GOTOOLCHAIN=local\)' "${TMPDIR}/template-gotoolchain.txt" ||
-		fail 'make test should refuse a newer go.mod with GOTOOLCHAIN=local instead of downloading a toolchain'
-	cp "${TMPDIR}/go.mod.orig" src/go.mod
+# Use the same isolated Go project for real builds and policy mutations.
+# A derived repository may have replaced both src/ and the runtime stages.
+create_go_fixture() {
+	mkdir -p "$1/config" "$1/src/cmd/app"
+	cp Makefile "$1/"
+	mkdir "$1/scripts"
+	cp scripts/build.sh scripts/test.sh scripts/workflow-policy.sh "$1/scripts/"
+	cp config/lockfile.cfg "$1/config/"
+	cat >"$1/Dockerfile" <<'EOF'
+ARG DEV_BASE_IMAGE
+ARG RUNTIME_BUILD_IMAGE
+ARG RUNTIME_BASE_IMAGE
+FROM ${RUNTIME_BUILD_IMAGE:-golang:trixie} AS runtime-build
+ENV GOTOOLCHAIN=local
+WORKDIR /build
+COPY src/ ./
+RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -o /out/app ./cmd/app
+FROM ${RUNTIME_BASE_IMAGE:-gcr.io/distroless/static-debian13:nonroot} AS runtime
+COPY --from=runtime-build /out/app /app
+USER nonroot:nonroot
+ENTRYPOINT ["/app"]
+FROM ${DEV_BASE_IMAGE:-golang:trixie} AS dev
+ENV GOTOOLCHAIN=local
+USER 65532:65532
+EOF
+	printf '%s\n' 'module example.invalid/fixture' 'go 1.22' >"$1/src/go.mod"
+	printf '%s\n' 'package main' 'import "fmt"' 'func main() { fmt.Println("Hello, World!") }' >"$1/src/cmd/app/main.go"
 }
 
-# Run the runtime policy against a mutated copy of the shipped Dockerfile/lockfile.
+test_go_images() (
+	go_dir=$(mktemp -d)
+	create_go_fixture "${go_dir}"
+	cd "${go_dir}"
+	# Use per-run tags so cleanup cannot delete another suite's images.
+	name="kc-go-check-$(basename "${go_dir}" | tr '[:upper:]' '[:lower:]')"
+	runtime_check_image="kc-template-runtime-check:${name}"
+	dev_check_image="${name}-example:local"
+	cat >config/project.cfg <<EOF
+. ./config/lockfile.cfg
+PROJECT_NAME='${name}'
+PROJECT_RUNTIME_IMAGE='${runtime_check_image}'
+PROJECT_BUILD_COMMAND=''
+PROJECT_LINT_COMMAND=''
+PROJECT_TEST_COMMAND='cd src && go test ./...'
+EOF
+	trap 'docker image rm "${runtime_check_image}" "${dev_check_image}" >/dev/null' EXIT
+	make build PROJECT_CFG_FILE=config/project.cfg
+	[ "$(docker image inspect --format '{{.Config.User}}' "${runtime_check_image}")" = 'nonroot:nonroot' ] || fail 'runtime image should run as nonroot:nonroot'
+	[ "$(docker run --rm --network=none --cap-drop=ALL --security-opt=no-new-privileges:true "${runtime_check_image}")" = 'Hello, World!' ] || fail 'runtime image should start the example'
+	runtime_container=$(docker create "${runtime_check_image}")
+	docker export "${runtime_container}" | tar -t >"${TMPDIR}/template-runtime-files.txt"
+	docker rm "${runtime_container}" >/dev/null
+	grep -qx 'app' "${TMPDIR}/template-runtime-files.txt" || fail 'runtime image should contain the /app binary'
+	! grep -Eq '(^build/|\.go$|^go\.mod$)' "${TMPDIR}/template-runtime-files.txt" || fail 'runtime image must not contain source or tests'
+	# A newer module must fail locally, without downloading another toolchain.
+	printf '%s\n' 'module example.invalid/fixture' 'go 1.999' >src/go.mod
+	if make test PROJECT_CFG_FILE=config/project.cfg TEST_MODE=src >toolchain.log 2>&1; then
+		fail 'make test should reject a module ahead of DEV_GO_IMAGE_LOCK'
+	fi
+	grep -Eq 'go\.mod requires go >= 1\.999 \(running go [^;]*; GOTOOLCHAIN=local\)' toolchain.log ||
+		fail 'make test should refuse a newer go.mod with GOTOOLCHAIN=local'
+)
+
+# Run the runtime policy against a mutated copy of the fixture Dockerfile/lockfile.
 # An optional fourth argument names another policy function to run instead.
 assert_runtime_policy_rejects() {
 	name=$1
@@ -1206,7 +1280,7 @@ assert_runtime_policy_rejects() {
 }
 
 test_runtime_image_policy() {
-	check_runtime_image_policy Dockerfile config/lockfile.cfg || fail 'runtime policy should accept the shipped Dockerfile and lockfile'
+	check_runtime_image_policy Dockerfile config/lockfile.cfg || fail 'runtime policy should accept the fixture Dockerfile and lockfile'
 	assert_runtime_policy_rejects 'an unpinned lock' \
 		"sed -i \"s#^DEV_DISTROLESS_STATIC_IMAGE_LOCK=.*#DEV_DISTROLESS_STATIC_IMAGE_LOCK='gcr.io/distroless/static-debian13:nonroot'#\" lockfile.cfg" \
 		'DEV_DISTROLESS_STATIC_IMAGE_LOCK must be pinned by digest'
@@ -1308,7 +1382,11 @@ EOF
 		# Older layered configs do not define the new variables: the scripts must
 		# fall back to the exact Go commands they ran before.
 		grep -Ev '^PROJECT_(BUILD|LINT|TEST|RUN)_COMMAND=' config/project.cfg >config/project.cfg.legacy
-		for cfg in config/project.cfg config/project.cfg.legacy; do
+		# Check explicit Go commands separately from the project's own commands.
+		cp config/project.cfg.legacy config/project.cfg.go
+		printf "%s='%s'\n" PROJECT_BUILD_COMMAND "${go_build}" PROJECT_LINT_COMMAND "${go_lint}" \
+			PROJECT_TEST_COMMAND "${go_test}" PROJECT_RUN_COMMAND "${go_run}" >>config/project.cfg.go
+		for cfg in config/project.cfg.go config/project.cfg.legacy; do
 			: >docker.log
 			PATH="${workdir}/fake-bin:${PATH}" sh ./scripts/build.sh "${cfg}" >/dev/null
 			PATH="${workdir}/fake-bin:${PATH}" sh ./scripts/test.sh src "${cfg}" >/dev/null
@@ -2267,8 +2345,16 @@ template | smoke | _regression)
 		test_update_lock_formats
 		test_image_locks_pinned
 		test_runtime_image_build
-		test_runtime_image_policy
-		test_dev_image_policy
+		(
+			. ./config/project.cfg
+			check_runtime_image_policy "${PROJECT_DOCKERFILE:-Dockerfile}"
+			check_dev_image_policy "${PROJECT_DOCKERFILE:-Dockerfile}"
+			go_dir=$(mktemp -d)
+			create_go_fixture "${go_dir}"
+			cd "${go_dir}"
+			test_runtime_image_policy
+			test_dev_image_policy
+		)
 		test_optional_k8s_scan_skip
 		test_scan_scanner_arguments
 		test_scan_image_vulns
@@ -2281,23 +2367,8 @@ template | smoke | _regression)
 		test_k8s_test_local_uses_kubeconfig_and_server_dry_run
 		exit 0
 	fi
-	# Exercise the shipped build/test code with the current image locks. The
-	# layered config only adds the opt-in runtime image, so one `make build` also
-	# builds it for real (the fake-docker tests cannot catch a broken `go build` or
-	# base image). Then check it is non-root, holds only the binary, and starts
-	# the example.
-	runtime_check_image='kc-template-runtime-check:local'
-	printf '%s\n' '. ./config/project.cfg' "PROJECT_RUNTIME_IMAGE='${runtime_check_image}'" >"${TMPDIR}/template-runtime.cfg"
-	make build PROJECT_CFG_FILE="${TMPDIR}/template-runtime.cfg"
-	[ "$(docker image inspect --format '{{.Config.User}}' "${runtime_check_image}")" = 'nonroot:nonroot' ] || fail 'runtime image should run as nonroot:nonroot'
-	[ "$(docker run --rm --network=none --cap-drop=ALL --security-opt=no-new-privileges:true "${runtime_check_image}")" = 'Hello, World!' ] || fail 'runtime image should start the example'
-	runtime_container=$(docker create "${runtime_check_image}")
-	docker export "${runtime_container}" | tar -t >"${TMPDIR}/template-runtime-files.txt"
-	docker rm "${runtime_container}" >/dev/null
-	grep -qx 'app' "${TMPDIR}/template-runtime-files.txt" || fail 'runtime image should contain the /app binary'
-	! grep -Eq '(^build/|\.go$|^go\.mod$)' "${TMPDIR}/template-runtime-files.txt" || fail 'runtime image must not contain source or tests'
-	docker image rm "${runtime_check_image}" >/dev/null
-	test_dev_image_rejects_newer_go_toolchain
+	make build
+	test_go_images
 	if template_skip_src_tests; then
 		printf '%s\n' 'Skipping nested src tests (TEMPLATE_SKIP_SRC_TESTS=true); they are covered by the test-code job.'
 	else

@@ -56,6 +56,10 @@ call instead of adding many new root targets.
     digest-pinned, including locks for tools the scan does not run.
 - `make update`: resolves reviewed image selectors into digest locks and syncs
   related generated references.
+  - Projects using only `DEV_SCAN_GITLEAKS_IMAGE` keep the Gitleaks lock and
+    `git`/`dir` commands. Rerun `make update` if an earlier update wrote that
+    image under the Betterleaks lock. Betterleaks v2 uses `git`/`fs` with
+    validation and analysis disabled.
 - `make renovate`: runs self-hosted Renovate when enabled.
 - `make dist`: builds release artifacts and integrity outputs under `dist/`.
 - `make k8s`: lints, renders, and packages the optional Helm chart.
@@ -71,6 +75,9 @@ call instead of adding many new root targets.
 - `TEST_MODE`: defaults to `src`. `template` runs isolated shell regressions and
   copied-repository build, test, Terraform, Helm, and packaging checks. `smoke`
   remains a compatibility alias for that same suite.
+  - The suite builds your project with its configured commands. A separate
+    Go fixture tests the non-root runtime and toolchain lock even after you
+    replace the example source and remove the optional runtime stages.
 - `TEMPLATE_SKIP_SRC_TESTS`: set to exactly `true` to skip the nested `src`
   tests inside `TEST_MODE=template`. CI uses it because `test-code` already runs
   them; leave it unset locally and for releases.
@@ -136,7 +143,8 @@ workflow runs a different implementation.
     otherwise run Docker with `DOCKER_BUILDKIT=1`: the legacy builder builds
     every stage above the target, including the runtime stages from their
     mutable fallback tags.
-- `make scan` checks that the `runtime` stage builds `FROM` the
+- `make scan` applies both dev and runtime policies to `PROJECT_DOCKERFILE`
+  (default `Dockerfile`). It checks that the `runtime` stage builds `FROM` the
   `RUNTIME_BASE_IMAGE` arg, keeps a digest-pinned lock (or an empty one from a
   blank selector), a non-root `USER` and group, and an exec-form `ENTRYPOINT`.
   - It also requires a `runtime-build` stage built `FROM` the
