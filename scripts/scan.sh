@@ -22,24 +22,6 @@ esac
 project_image=${PROJECT_IMAGE:-kc-secure-template-dev:local}
 project_dockerfile=${PROJECT_DOCKERFILE:-Dockerfile}
 project_build_target=${PROJECT_BUILD_TARGET:-dev}
-# Opt-in vulnerability scan of a built image (off unless set to true). The target
-# defaults to the distroless runtime stage; the dev image carries toolchains on
-# purpose, so it is not a sensible target.
-scan_image_vulns=${PROJECT_SCAN_IMAGE_VULNS-false}
-# Reject anything but true/false so a typo such as TRUE or 1 cannot silently
-# leave this security check off.
-case "${scan_image_vulns}" in
-true | false) ;;
-*)
-	printf 'PROJECT_SCAN_IMAGE_VULNS must be true or false, not %s\n' "${scan_image_vulns}" >&2
-	exit 1
-	;;
-esac
-scan_image_target=${PROJECT_SCAN_IMAGE_TARGET:-runtime}
-# A per-project tag keeps two checkouts on one Docker host from scanning each
-# other's image; cleanup removes it again.
-scan_image_tag="${PROJECT_NAME:-kc-secure-template}-vuln-scan:local"
-scan_image_built=false
 
 # Match the container runtime user to the host user for bind-mounted files.
 docker_uid=${DOCKER_UID:-$(id -u)}
@@ -52,21 +34,13 @@ mkdir -p "${docker_home_source}" "${docker_tmpdir}"
 k8s_stage_dir=''
 k8s_metadata_file=''
 k8s_log=''
-scan_image_tar=''
 
 cleanup() {
 	# Ignore repeat signals so a second Ctrl-C cannot cut cleanup short.
 	trap '' HUP INT TERM
-	# The saved image tarball can be large; remove it whether the scan passed or failed.
-	[ -z "${scan_image_tar}" ] || rm -f "${scan_image_tar}"
-	# Report a failed removal but keep going: the image may never have been built
-	# (a failed build sets scan_image_built first), and under `set -e` an
-	# unguarded failure here would end cleanup early, leaving the k8s temp files
-	# below, and replace the scan's own exit status.
-	if [ "${scan_image_built}" = true ]; then
-		docker image rm "${scan_image_tag}" >/dev/null ||
-			printf 'warning: could not remove scan image %s\n' "${scan_image_tag}" >&2
-	fi
+	# Remove the opt-in image scan's tarball and image (see cleanup_image_scan).
+	# The guard covers a signal that lands before workflow-policy.sh is loaded.
+	! command -v cleanup_image_scan >/dev/null 2>&1 || cleanup_image_scan
 	[ -z "${k8s_log}" ] || rm -f "${k8s_log}"
 	if [ -n "${k8s_stage_dir}" ]; then
 		rm -rf "${k8s_stage_dir}"
@@ -86,7 +60,12 @@ trap 'exit 143' TERM
 . ./scripts/workflow-policy.sh
 . ./scripts/commit-policy.sh
 . ./scripts/agent-policy.sh
+# Opt-in runtime image vulnerability scan settings (see load_image_scan_settings).
+load_image_scan_settings
 require_buildkit "make scan"
+printf '\n==> Check image locks\n'
+# Every image lock must be digest-pinned, including tools no scan step runs.
+check_image_locks_pinned config/lockfile.cfg
 # Check the runtime locks for every target this scan builds before any build
 # starts, so an unpinned lock fails fast (see require_runtime_locks).
 require_runtime_locks "${project_build_target}" "build the ${project_build_target} image in make scan"
@@ -113,19 +92,7 @@ check_commit_attribution_policy
 # $1 is the target and $2 the image tag. The RUNTIME_* locks were checked up
 # front by require_runtime_locks; each is passed whenever it is set (see there).
 build_scan_target() {
-	# GitHub Actions can opt into Buildx cache export/import without changing local defaults.
-	build_command=build
-	[ -z "${DOCKER_BUILD_EXTRA_ARGS:-}" ] || build_command="buildx build --load ${DOCKER_BUILD_EXTRA_ARGS}"
-	# shellcheck disable=SC2086
-	docker ${build_command} \
-		--build-arg DEV_BASE_IMAGE="${DEV_BASE_IMAGE_LOCK:-${DEV_BASE_IMAGE}}" \
-		--build-arg DEV_PACKAGE_SNAPSHOT="${DEV_PACKAGE_SNAPSHOT_LOCK}" \
-		--build-arg DEBIAN_APT_SNAPSHOT="${DEV_PACKAGE_SNAPSHOT_LOCK}" \
-		${DEV_GO_IMAGE_LOCK:+--build-arg RUNTIME_BUILD_IMAGE=${DEV_GO_IMAGE_LOCK}} \
-		${DEV_DISTROLESS_STATIC_IMAGE_LOCK:+--build-arg RUNTIME_BASE_IMAGE=${DEV_DISTROLESS_STATIC_IMAGE_LOCK}} \
-		--target "$1" \
-		-f "${project_dockerfile}" \
-		-t "$2" .
+	build_project_image "${project_dockerfile}" "$1" "$2"
 }
 
 printf '\n==> Build project image\n'
@@ -180,7 +147,8 @@ fi
 
 # Secret scanning is security-sensitive, so require a digest-pinned scanner image.
 # Derived repositories that have not renamed their lock yet keep scanning with
-# DEV_SCAN_GITLEAKS_IMAGE_LOCK; gitleaks v8.19+ accepts the same git/dir commands.
+# DEV_SCAN_GITLEAKS_IMAGE_LOCK; gitleaks v8.19+ accepts the betterleaks v1
+# git/dir commands.
 # The lock name is kept with the image so a pin error names the variable the
 # user actually set.
 if [ -n "${DEV_SCAN_BETTERLEAKS_IMAGE_LOCK:-}" ] || [ -z "${DEV_SCAN_GITLEAKS_IMAGE_LOCK:-}" ]; then
@@ -190,18 +158,41 @@ else
 	secret_scan_lock_name=DEV_SCAN_GITLEAKS_IMAGE_LOCK
 	secret_scan_image=${DEV_SCAN_GITLEAKS_IMAGE_LOCK}
 fi
-case "${secret_scan_image}" in
-*@sha256:*) ;;
-*)
-	printf '%s must be pinned by digest\n' "${secret_scan_lock_name}" >&2
-	exit 1
-	;;
-esac
+require_pinned_lock "${secret_scan_lock_name}" "${secret_scan_image}" 'run the secret scan'
+
+# Betterleaks v2 renamed the non-Git scan from `dir` to `fs` and turned `-v` into
+# --validate. gitleaks and betterleaks v1 keep the old command line. Read the
+# major version from the reviewed selector, which `make update` resolves the lock from.
+secret_scan_cli=v2
+if [ "${secret_scan_lock_name}" = DEV_SCAN_GITLEAKS_IMAGE_LOCK ]; then
+	secret_scan_cli=v1
+else
+	case "${DEV_SCAN_BETTERLEAKS_IMAGE:-}" in
+	*:v1.* | *:1.*) secret_scan_cli=v1 ;;
+	esac
+fi
 
 printf '\n==> Run secret scan\n'
 # Prefer Git-aware scanning so removed-but-still-reachable secrets in history are
-# caught; fall back to a plain directory scan when Git metadata is unavailable.
-secret_scan_mode=dir
+# caught; fall back to a plain filesystem scan when Git metadata is unavailable.
+set -- --no-banner --redact --exit-code 1
+if [ "${secret_scan_cli}" = v2 ]; then
+	# v2 never loads .betterleaks.toml or .gitleaks.toml from the scanned tree, so
+	# a checked-in config would quietly stop applying its custom rules. Fail
+	# closed rather than scan with fewer rules than the repository expects.
+	for secret_scan_config in .betterleaks.toml .gitleaks.toml; do
+		if [ -e "${secret_scan_config}" ]; then
+			printf '%s is ignored by betterleaks v2; port its rules into a reviewed config and pass it with --config in scripts/scan.sh, or remove it\n' "${secret_scan_config}" >&2
+			exit 1
+		fi
+	done
+	secret_scan_mode=fs
+	# Detection only. v2 also reads BETTERLEAKS_VALIDATE/BETTERLEAKS_ANALYZE, so
+	# say it explicitly; the container has no network either way.
+	set -- "$@" --validate=false --analyze=false
+else
+	secret_scan_mode=dir
+fi
 [ -d .git ] && secret_scan_mode=git
 # The scanner only reads the checkout and never validates findings against live
 # APIs (no --validation), so it runs with no network and a read-only mount: a
@@ -217,7 +208,7 @@ docker run --rm --user "${docker_uid}:${docker_gid}" \
 	-v "$(pwd):/repo:ro" \
 	-w /repo \
 	"${secret_scan_image}" \
-	"${secret_scan_mode}" /repo --no-banner --redact --exit-code 1
+	"${secret_scan_mode}" /repo "$@"
 
 printf '\n==> Run workflow lint\n'
 # Use actionlint in a container so CI and local runs use the same tool version.
@@ -250,28 +241,13 @@ rm -f "${actionlint_config}"
 [ "${actionlint_status}" -eq 0 ] || exit "${actionlint_status}"
 
 zizmor_scan_image=${DEV_SCAN_ZIZMOR_IMAGE_LOCK}
-case "${zizmor_scan_image}" in
-*@sha256:*) ;;
-*)
-	printf 'DEV_SCAN_ZIZMOR_IMAGE_LOCK must be pinned by digest\n' >&2
-	exit 1
-	;;
-esac
+require_pinned_lock DEV_SCAN_ZIZMOR_IMAGE_LOCK "${zizmor_scan_image}" 'run zizmor'
 
 printf '\n==> Run GitHub Actions security scan\n'
 # zizmor complements actionlint by checking workflow security footguns without
 # executing workflow code. The shared helper in scripts/workflow-policy.sh keeps
 # the flags identical between this scan and the regression fixtures.
 run_workflow_security_scan "${zizmor_scan_image}" "$(pwd)"
-
-trivy_scan_image=${DEV_SCAN_TRIVY_IMAGE_LOCK}
-case "${trivy_scan_image}" in
-*@sha256:*) ;;
-*)
-	printf 'DEV_SCAN_TRIVY_IMAGE_LOCK must be pinned by digest\n' >&2
-	exit 1
-	;;
-esac
 
 printf '\n==> Run misconfiguration scan\n'
 # Trivy complements the other scanners by checking Dockerfile and Terraform
@@ -286,18 +262,12 @@ printf '\n==> Run misconfiguration scan\n'
 # gitignored .cache and .tmp trees so local runs match a fresh CI checkout.
 # --tf-exclude-downloaded-modules also covers modules the evaluator loads
 # through .terraform/modules/modules.json, including other Terraform roots.
-docker run --rm --user "${docker_uid}:${docker_gid}" \
-	--cap-drop=ALL \
-	--security-opt=no-new-privileges:true \
+run_trivy \
 	--network=none \
-	-e HOME="${docker_home}" \
-	-e XDG_CACHE_HOME="${docker_cache_home}" \
-	-e TRIVY_CACHE_DIR="${docker_cache_home}/trivy" \
-	-v "${docker_home_source}:${docker_home}" \
 	-v "${docker_tmpdir}:/tmp" \
 	-v "$(pwd):/workspace:ro" \
 	-w /workspace \
-	"${trivy_scan_image}" \
+	-- \
 	fs \
 	--scanners misconfig \
 	--misconfig-scanners dockerfile,terraform \
@@ -306,9 +276,6 @@ docker run --rm --user "${docker_uid}:${docker_gid}" \
 	--skip-dirs /workspace/.tmp \
 	--tf-exclude-downloaded-modules \
 	--ignorefile /workspace/config/.trivyignore \
-	--severity HIGH,CRITICAL \
-	--exit-code 1 \
-	--skip-version-check \
 	--skip-check-update \
 	/workspace
 
@@ -316,52 +283,19 @@ docker run --rm --user "${docker_uid}:${docker_gid}" \
 if [ "${scan_image_vulns}" = true ]; then
 	printf '\n==> Run image vulnerability scan\n'
 	# The runtime locks for this target were checked before the first build.
-	scan_image_built=true
-	build_scan_target "${scan_image_target}" "${scan_image_tag}"
-	scan_image_tar=$(mktemp "${docker_tmpdir}/scan-image.XXXXXX")
-	docker save -o "${scan_image_tar}" "${scan_image_tag}"
-	# Unlike the other scanners, Trivy needs network access here to fetch its
-	# vulnerability database. So it gets only the tarball and the reviewed ignore
-	# file, read-only, plus its own cache in the Docker home, not the shared temp
-	# directory.
-	docker run --rm --user "${docker_uid}:${docker_gid}" \
-		--cap-drop=ALL \
-		--security-opt=no-new-privileges:true \
-		-e HOME="${docker_home}" \
-		-e XDG_CACHE_HOME="${docker_cache_home}" \
-		-e TRIVY_CACHE_DIR="${docker_cache_home}/trivy" \
-		-v "${docker_home_source}:${docker_home}" \
-		-v "${scan_image_tar}:/scan/image.tar:ro" \
-		-v "$(pwd)/config/.trivyignore:/scan/.trivyignore:ro" \
-		"${trivy_scan_image}" \
-		image \
-		--input /scan/image.tar \
-		--ignorefile /scan/.trivyignore \
-		--scanners vuln \
-		--severity HIGH,CRITICAL \
-		--exit-code 1 \
-		--skip-version-check
+	scan_project_image_vulns "${project_dockerfile}"
 fi
 
 printf '\n==> Run Kubernetes manifest scan\n'
 if [ -n "${k8s_render_file_scan_path}" ]; then
-	docker run --rm --user "${docker_uid}:${docker_gid}" \
-		--cap-drop=ALL \
-		--security-opt=no-new-privileges:true \
+	run_trivy \
 		--network=none \
-		-e HOME="${docker_home}" \
-		-e XDG_CACHE_HOME="${docker_cache_home}" \
-		-e TRIVY_CACHE_DIR="${docker_cache_home}/trivy" \
-		-v "${docker_home_source}:${docker_home}" \
 		-v "${docker_tmpdir}:/tmp" \
 		-v "$(pwd):/workspace:ro" \
 		-w /workspace \
-		"${trivy_scan_image}" \
+		-- \
 		config \
 		--ignorefile /workspace/config/.trivyignore \
-		--severity HIGH,CRITICAL \
-		--exit-code 1 \
-		--skip-version-check \
 		--skip-check-update \
 		"${k8s_render_file_scan_path}"
 else

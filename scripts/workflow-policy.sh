@@ -15,6 +15,41 @@ require_pinned_lock() {
 	}
 }
 
+# Return non-zero unless every non-empty `*_IMAGE_LOCK` in lock file $1 is
+# digest-pinned, naming each offender. make scan runs this up front, so a lock
+# for a tool that no scan step runs (Renovate, Terraform, kubectl, ...) is
+# checked too. A blank lock means an optional image is turned off, so it passes.
+# DEV_PACKAGE_SNAPSHOT_LOCK is a timestamp, not an image, so it is not checked.
+check_image_locks_pinned() {
+	[ -f "$1" ] || {
+		printf 'missing image lock file %s; run make update\n' "$1" >&2
+		return 1
+	}
+	locks_ok=true
+	# Check the generated assignment syntax before extracting values. Filtering
+	# only matching assignments would silently skip edited, unpinned locks.
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in
+		'' | '#'* ) continue ;;
+		*_IMAGE_LOCK*) ;;
+		*) continue ;;
+		esac
+		if ! printf '%s\n' "$line" | grep -Eq "^[A-Z0-9_]+_IMAGE_LOCK='[^']*'$"; then
+			printf 'invalid image lock assignment in %s; run make update\n' "$1" >&2
+			locks_ok=false
+			continue
+		fi
+		lock_name=${line%%=*}
+		lock_value=${line#*=\'}
+		lock_value=${lock_value%\'}
+		[ -n "$lock_value" ] || continue
+		is_digest_pinned "${lock_value}" && continue
+		printf '%s must be pinned by digest in %s; run make update\n' "${lock_name}" "$1" >&2
+		locks_ok=false
+	done <"$1"
+	[ "${locks_ok}" = true ]
+}
+
 # Exit unless both runtime locks are digest-pinned when Dockerfile target $1 is
 # not dev; $2 says what needs them. Any target but dev may build on the runtime
 # stages, including a derived stage `FROM runtime`, so none may fall back to the
@@ -27,6 +62,141 @@ require_runtime_locks() {
 	[ "$1" = dev ] && return 0
 	require_pinned_lock DEV_GO_IMAGE_LOCK "${DEV_GO_IMAGE_LOCK:-}" "$2"
 	require_pinned_lock DEV_DISTROLESS_STATIC_IMAGE_LOCK "${DEV_DISTROLESS_STATIC_IMAGE_LOCK:-}" "$2"
+}
+
+# Print the RUNTIME_* --build-arg words for each runtime lock that is set, for
+# unquoted use in a docker build command line. A blank lock is left out: an
+# empty --build-arg would override the Dockerfile's `ARG X=default` and leave a
+# blank FROM (see require_runtime_locks). Lock values are image references and
+# never contain spaces, so word splitting is safe here.
+runtime_build_args() {
+	[ -z "${DEV_GO_IMAGE_LOCK:-}" ] || printf ' --build-arg RUNTIME_BUILD_IMAGE=%s' "${DEV_GO_IMAGE_LOCK}"
+	[ -z "${DEV_DISTROLESS_STATIC_IMAGE_LOCK:-}" ] || printf ' --build-arg RUNTIME_BASE_IMAGE=%s' "${DEV_DISTROLESS_STATIC_IMAGE_LOCK}"
+}
+
+# Build target $2 of Dockerfile $1 as image $3 with the pinned dev and runtime
+# build args. make scan and make dist share this so their args never drift;
+# callers check the runtime locks first with require_runtime_locks. GitHub
+# Actions can opt into a Buildx cache through DOCKER_BUILD_EXTRA_ARGS without
+# changing local defaults.
+build_project_image() {
+	build_command=build
+	[ -z "${DOCKER_BUILD_EXTRA_ARGS:-}" ] || build_command="buildx build --load ${DOCKER_BUILD_EXTRA_ARGS}"
+	# shellcheck disable=SC2046,SC2086
+	docker ${build_command} \
+		--build-arg DEV_BASE_IMAGE="${DEV_BASE_IMAGE_LOCK:-${DEV_BASE_IMAGE}}" \
+		--build-arg DEV_PACKAGE_SNAPSHOT="${DEV_PACKAGE_SNAPSHOT_LOCK}" \
+		--build-arg DEBIAN_APT_SNAPSHOT="${DEV_PACKAGE_SNAPSHOT_LOCK}" \
+		$(runtime_build_args) \
+		--target "$2" \
+		-f "$1" \
+		-t "$3" .
+}
+
+# Read the opt-in runtime image vulnerability scan settings that make scan and
+# make dist share. PROJECT_SCAN_IMAGE_VULNS is off unless set to true; anything
+# but true/false exits, so a typo such as TRUE or 1 cannot silently leave this
+# security check off. The target defaults to the distroless runtime stage; the
+# dev image carries toolchains on purpose, so it is not a sensible target. A
+# per-invocation tag keeps two checkouts on one Docker host from scanning each
+# other's image; cleanup_image_scan removes it again.
+load_image_scan_settings() {
+	scan_image_vulns=${PROJECT_SCAN_IMAGE_VULNS-false}
+	case "${scan_image_vulns}" in
+	true | false) ;;
+	*)
+		printf 'PROJECT_SCAN_IMAGE_VULNS must be true or false, not %s\n' "${scan_image_vulns}" >&2
+		exit 1
+		;;
+	esac
+	scan_image_target=${PROJECT_SCAN_IMAGE_TARGET:-runtime}
+	scan_image_tag=''
+	scan_image_built=false
+	scan_image_tar=''
+}
+
+# Run the pinned Trivy image with the hardening and output settings every Trivy
+# run shares: non-root user, no capabilities, no privilege escalation, a cache
+# in the Docker home, HIGH/CRITICAL findings only, non-zero exit on a finding,
+# and no version check. Arguments before `--` are extra `docker run` options
+# (network, mounts, working directory); arguments after it are the Trivy
+# subcommand, flags and target. The loop rebuilds "$@" in place, swapping the
+# `--` for the image, so every argument keeps its own quoting (POSIX sh has no
+# arrays). Trivy accepts flags after the target, so the shared flags go last.
+# Callers set the docker_* user and home variables, as scan.sh and dist.sh do.
+run_trivy() {
+	require_pinned_lock DEV_SCAN_TRIVY_IMAGE_LOCK "${DEV_SCAN_TRIVY_IMAGE_LOCK:-}" 'run trivy'
+	trivy_args_left=$#
+	trivy_image_added=false
+	while [ "${trivy_args_left}" -gt 0 ]; do
+		trivy_arg=$1
+		shift
+		if [ "${trivy_arg}" = -- ] && [ "${trivy_image_added}" = false ]; then
+			set -- "$@" "${DEV_SCAN_TRIVY_IMAGE_LOCK}"
+			trivy_image_added=true
+		else
+			set -- "$@" "${trivy_arg}"
+		fi
+		trivy_args_left=$((trivy_args_left - 1))
+	done
+	[ "${trivy_image_added}" = true ] || {
+		printf 'run_trivy needs -- between docker options and Trivy arguments\n' >&2
+		return 1
+	}
+	docker run --rm --user "${docker_uid}:${docker_gid}" \
+		--cap-drop=ALL \
+		--security-opt=no-new-privileges:true \
+		-e HOME="${docker_home}" \
+		-e XDG_CACHE_HOME="${docker_cache_home}" \
+		-e TRIVY_CACHE_DIR="${docker_cache_home}/trivy" \
+		-v "${docker_home_source}:${docker_home}" \
+		"$@" \
+		--severity HIGH,CRITICAL \
+		--exit-code 1 \
+		--skip-version-check
+}
+
+# Build the scan target from Dockerfile $1, save it to a tarball, and scan it
+# with Trivy for HIGH/CRITICAL vulnerabilities. Only Trivy's report goes to
+# stdout (build and save output go to stderr), so make dist can keep the report
+# as release evidence. Returns non-zero on a build failure or a finding. Each
+# step checks its own status, because callers run this inside `if`, where
+# `set -e` does not apply. Callers check the target's runtime locks first
+# (require_runtime_locks) and run cleanup_image_scan on exit.
+scan_project_image_vulns() {
+	# Reserve a random suffix before building so even identical project names
+	# on a shared Docker daemon have separate build, save and cleanup targets.
+	scan_image_tar=$(mktemp "${docker_tmpdir}/scan-image.XXXXXXXXXXXX") || return 1
+	scan_image_tag="${PROJECT_NAME:-kc-secure-template}-vuln-scan:${scan_image_tar##*/}"
+	# Set before the build so cleanup also removes a partly built image.
+	scan_image_built=true
+	build_project_image "$1" "${scan_image_target}" "${scan_image_tag}" >&2 || return 1
+	docker save -o "${scan_image_tar}" "${scan_image_tag}" >&2 || return 1
+	# Unlike the other scanners, Trivy needs network access here to fetch its
+	# vulnerability database. So it gets only the tarball and the reviewed ignore
+	# file, read-only, plus its own cache in the Docker home, not the shared temp
+	# directory.
+	run_trivy \
+		-v "${scan_image_tar}:/scan/image.tar:ro" \
+		-v "$(pwd)/config/.trivyignore:/scan/.trivyignore:ro" \
+		-- \
+		image \
+		--input /scan/image.tar \
+		--ignorefile /scan/.trivyignore \
+		--scanners vuln
+}
+
+# Remove the image scan's tarball and image; for EXIT traps. The tarball can be
+# large, so it goes whether the scan passed or failed. A failed image removal
+# is reported but does not fail cleanup: the image may never have been built,
+# and under `set -e` an unguarded failure would end the caller's cleanup early
+# and replace its exit status.
+cleanup_image_scan() {
+	[ -z "${scan_image_tar:-}" ] || rm -f "${scan_image_tar}"
+	if [ "${scan_image_built:-false}" = true ]; then
+		docker image rm "${scan_image_tag}" >/dev/null ||
+			printf 'warning: could not remove scan image %s\n' "${scan_image_tag}" >&2
+	fi
 }
 
 # Exit when the legacy builder is requested, and otherwise force BuildKit.

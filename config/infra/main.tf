@@ -5,6 +5,9 @@ locals {
     var.allow_squash_merge ? "squash" : "",
     var.allow_rebase_merge ? "rebase" : "",
   ])
+
+  # GitHub's fixed ID for the built-in repository admin role in ruleset bypass lists.
+  repository_admin_role_id = 5
 }
 
 resource "github_repository" "repository" {
@@ -59,6 +62,19 @@ resource "github_repository_ruleset" "default_branch" {
   target      = "branch"
   enforcement = var.ruleset_enforcement
 
+  # Opt-in administrator bypass. GitHub's built-in "Repository admin" role has
+  # actor_id 5; "always" lets an admin skip the ruleset for direct pushes and
+  # PR merges alike. Keep it off unless a maintainer needs an escape hatch
+  # (for example, to fix a mistaken release tag).
+  dynamic "bypass_actors" {
+    for_each = var.ruleset_admin_bypass ? [1] : []
+    content {
+      actor_id    = local.repository_admin_role_id
+      actor_type  = "RepositoryRole"
+      bypass_mode = "always"
+    }
+  }
+
   conditions {
     ref_name {
       include = ["~DEFAULT_BRANCH"]
@@ -105,6 +121,19 @@ resource "github_repository_ruleset" "release_tags" {
   repository  = github_repository.repository.name
   target      = "tag"
   enforcement = var.ruleset_enforcement
+
+  # Opt-in administrator bypass. GitHub's built-in "Repository admin" role has
+  # actor_id 5; "always" lets an admin skip the ruleset for direct pushes and
+  # PR merges alike. Keep it off unless a maintainer needs an escape hatch
+  # (for example, to fix a mistaken release tag).
+  dynamic "bypass_actors" {
+    for_each = var.ruleset_admin_bypass ? [1] : []
+    content {
+      actor_id    = local.repository_admin_role_id
+      actor_type  = "RepositoryRole"
+      bypass_mode = "always"
+    }
+  }
 
   conditions {
     ref_name {
