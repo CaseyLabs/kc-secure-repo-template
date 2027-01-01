@@ -813,6 +813,8 @@ exit 0
 EOF
 		chmod +x fake-bin/docker
 		sed -e "/^DEV_K8S_HELM_IMAGE=/d" config/project.cfg >config/project.cfg.test
+		# Exercise the unset default even if the project opts in.
+		printf '%s\n' 'unset PROJECT_SCAN_IMAGE_VULNS' >>config/project.cfg.test
 		. ./config/lockfile.cfg
 
 		# Without Git metadata the secret scan falls back to a plain filesystem
@@ -1372,6 +1374,22 @@ EOF
 	rm -rf "${workdir}"
 }
 
+# A derived project can enable image scanning in its shipped config. The
+# scanner fixtures must still exercise the default and opt-in paths separately.
+test_fixtures_with_image_scan_enabled() {
+	enabled_dir=$(mktemp -d)
+	(
+		root_dir=$(pwd)
+		cd "${enabled_dir}"
+		copy_template_fixture "${root_dir}"
+		printf '%s\n' 'PROJECT_SCAN_IMAGE_VULNS=true' >>config/project.cfg
+		sh scripts/test-release.sh
+		test_scan_scanner_arguments
+		test_dist_scanner_arguments
+	)
+	rm -rf "${enabled_dir}"
+}
+
 test_dist_scanner_arguments() {
 	workdir=$(mktemp -d)
 	root_dir=$(pwd)
@@ -1408,6 +1426,9 @@ EOF
 		chmod +x fake-bin/docker
 		. ./config/lockfile.cfg
 
+		# Reset only this disposable copy. The build-target cases below also
+		# need the default so the runtime scan does not require their blank locks.
+		printf '%s\n' 'unset PROJECT_SCAN_IMAGE_VULNS' >>config/project.cfg
 		PATH="${workdir}/fake-bin:${PATH}" sh ./scripts/dist.sh config/project.cfg >${TMPDIR}/template-dist-args.txt
 		# The release command writes dist/, so only it keeps a writable checkout.
 		grep -F -- 'scripts/template.sh release' docker.log | grep -Fq -- ':/workspace ' || fail 'release command should mount the repository read-write'
@@ -2239,6 +2260,7 @@ template | smoke | _regression)
 		test_scan_image_vulns
 		test_scan_cleanup_and_build_args
 		test_dist_scanner_arguments
+		test_fixtures_with_image_scan_enabled
 		test_workflow_command_overrides
 		test_k8s_shell_inputs_are_not_executed
 		test_k8s_render_file_scan_path
