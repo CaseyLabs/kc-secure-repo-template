@@ -614,7 +614,7 @@ EOF
 		printf '%s\n' "${trivy_line}" | grep -Fq -- '--ignorefile /scan/.trivyignore' || fail 'image scan should read the reviewed ignore file'
 		assert_trivy_run_hardened "${trivy_line}" 'the Trivy image scan'
 		scan_tag=$(awk '/^save -o / {print $NF}' docker.log)
-		case "$scan_tag" in kc-secure-template-vuln-scan:scan-image.?*) ;; *) fail 'expected an invocation-specific image tag' ;; esac
+		case "$scan_tag" in renamed-fixture-vuln-scan:scan-image.?*) ;; *) fail 'expected an invocation-specific image tag' ;; esac
 		grep -Fxq "image rm $scan_tag" docker.log || fail 'scan should remove the scan image afterwards'
 		[ -z "$(find scan-tmp -name 'scan-image.*')" ] || fail 'scan should delete the image tarball after a passing scan'
 
@@ -736,11 +736,13 @@ EOF
 		grep -Fq 'DEV_GO_IMAGE_LOCK must be pinned by digest' ${TMPDIR}/template-scan-derived-blank.txt || fail 'scan should name the unpinned lock for a derived target'
 
 		# The dev target needs no runtime locks, so blank selectors still scan it.
+		: >docker.log
 		printf '%s\n' "PROJECT_SCAN_IMAGE_TARGET='dev'" "DEV_DISTROLESS_STATIC_IMAGE_LOCK=''" >>config/project.cfg.test
 		PATH="${workdir}/fake-bin:${PATH}" DOCKER_TMPDIR="${workdir}/scan-tmp" sh ./scripts/scan.sh config/project.cfg.test >${TMPDIR}/template-scan-dev-blank.txt 2>&1 || fail 'scan should build the dev target without runtime locks'
 		# Both locks are blank by now. A blank lock is omitted, not passed empty: an
 		# empty --build-arg would override an `ARG X=default` and leave a blank FROM.
-		! grep -F -- '-t kc-secure-template-vuln-scan:scan-image.' docker.log | tail -n 1 | grep -Fq -- 'RUNTIME_' || fail 'blank locks should be omitted from the dev scan build'
+		dev_build=$(grep -F -- '-t renamed-fixture-vuln-scan:scan-image.' docker.log) || fail 'expected a dev scan build for the renamed project'
+		! printf '%s\n' "$dev_build" | grep -Fq -- 'RUNTIME_' || fail 'blank locks should be omitted from the dev scan build'
 
 		# The main project image build gets the same pinned RUNTIME_* args, so a
 		# derived PROJECT_BUILD_TARGET never builds from the mutable default tags.
@@ -1202,7 +1204,13 @@ create_go_fixture() {
 	cp Makefile "$1/"
 	mkdir "$1/scripts"
 	cp scripts/build.sh scripts/test.sh scripts/workflow-policy.sh "$1/scripts/"
-	cp config/lockfile.cfg "$1/config/"
+	# These pins belong to the Go example only. Refresh them together when
+	# updating the example toolchain, independently of the adopter's stack.
+	cat >"$1/config/lockfile.cfg" <<'EOF'
+DEV_PACKAGE_SNAPSHOT_LOCK='20261026T000000Z'
+DEV_GO_IMAGE_LOCK='golang:1.26.12-trixie@sha256:d4ca7b1da911392371dfaa6475e733b7a6426da36ab8d28ccc7b0899c8191cf9'
+DEV_DISTROLESS_STATIC_IMAGE_LOCK='gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5'
+EOF
 	cat >"$1/Dockerfile" <<'EOF'
 ARG DEV_BASE_IMAGE
 ARG RUNTIME_BUILD_IMAGE
@@ -1562,7 +1570,7 @@ EOF
 		grep -Fq -- "- Image vulnerability scan: \`dist/image-vuln-report.txt\`, target \`runtime\`, Trivy \`${DEV_SCAN_TRIVY_IMAGE_LOCK}\`, severity \`HIGH,CRITICAL\`, outcome \`passed\`." dist/SECURITY-ANALYSIS.md || fail 'SECURITY-ANALYSIS.md should record the image scan target, Trivy image, threshold and outcome'
 		grep -Fq 'fake trivy image report' dist/SECURITY-ANALYSIS.md || fail 'SECURITY-ANALYSIS.md should include the image report'
 		scan_tag=$(awk '/^save -o / {print $NF}' docker.log)
-		case "$scan_tag" in kc-secure-template-vuln-scan:scan-image.?*) ;; *) fail 'expected an invocation-specific image tag' ;; esac
+		case "$scan_tag" in renamed-fixture-vuln-scan:scan-image.?*) ;; *) fail 'expected an invocation-specific image tag' ;; esac
 		grep -Fxq "image rm $scan_tag" docker.log || fail 'dist should remove the scan image afterwards'
 		[ -z "$(find scan-tmp -name 'scan-image.*')" ] || fail 'dist should delete the image tarball after a passing scan'
 
@@ -1575,7 +1583,7 @@ EOF
 		grep -Fq 'image vulnerability scan failed' dist.txt || fail 'dist should say the image scan failed'
 		[ ! -e dist/SECURITY-ANALYSIS.md ] || fail 'a failed image scan should leave no release evidence'
 		scan_tag=$(awk '/^save -o / {print $NF}' docker.log)
-		case "$scan_tag" in kc-secure-template-vuln-scan:scan-image.?*) ;; *) fail 'expected an invocation-specific image tag' ;; esac
+		case "$scan_tag" in renamed-fixture-vuln-scan:scan-image.?*) ;; *) fail 'expected an invocation-specific image tag' ;; esac
 		grep -Fxq "image rm $scan_tag" docker.log || fail 'dist should remove the scan image after a failed scan'
 		[ -z "$(find scan-tmp -name 'scan-image.*')" ] || fail 'dist should delete the image tarball after a failed scan'
 
@@ -1727,13 +1735,14 @@ EOF
 		cat >config/project.cfg.test <<'EOF'
 . ./config/project.cfg
 DEV_K8S_HELM_IMAGE='fake-helm'
+PROJECT_NAME='shell-fixture'
 K8S_NAME_OVERRIDE="safe; touch ${TMPDIR}/template-k8s-shell-proof #"
 K8S_VALUES_FILE="${TMPDIR}/template-k8s-shell-values.yaml"
 EOF
 		rm -f ${TMPDIR}/template-k8s-shell-proof
 		PATH="${workdir}/fake-bin:${PATH}" sh ./scripts/k8s.sh config/project.cfg.test >${TMPDIR}/template-k8s-shell-safe.txt
 		[ ! -f ${TMPDIR}/template-k8s-shell-proof ] || fail 'k8s should not execute shell metacharacters from project config values'
-		grep -F -- "nameOverride=safe; touch ${TMPDIR}/template-k8s-shell-proof #" .tmp/k8s/rendered/kc-secure-template.yaml || fail 'k8s should pass unsafe-looking overrides as literal Helm arguments'
+		grep -F -- "nameOverride=safe; touch ${TMPDIR}/template-k8s-shell-proof #" .tmp/k8s/rendered/shell-fixture.yaml || fail 'k8s should pass unsafe-looking overrides as literal Helm arguments'
 	)
 	rm -rf "${workdir}"
 }
@@ -2345,18 +2354,10 @@ template | smoke | _regression)
 		test_update_lock_formats
 		test_image_locks_pinned
 		test_runtime_image_build
-		(
-			. ./config/project.cfg
-			check_runtime_image_policy "${PROJECT_DOCKERFILE:-Dockerfile}"
-			check_dev_image_policy "${PROJECT_DOCKERFILE:-Dockerfile}"
-			go_dir=$(mktemp -d)
-			create_go_fixture "${go_dir}"
-			cd "${go_dir}"
-			test_runtime_image_policy
-			test_dev_image_policy
-		)
 		test_optional_k8s_scan_skip
 		test_scan_scanner_arguments
+		# Exercise scan and dist with a renamed project on every template run.
+		printf "%s\n" "PROJECT_NAME='renamed-fixture'" >>config/project.cfg
 		test_scan_image_vulns
 		test_scan_cleanup_and_build_args
 		test_dist_scanner_arguments
@@ -2365,6 +2366,22 @@ template | smoke | _regression)
 		test_k8s_shell_inputs_are_not_executed
 		test_k8s_render_file_scan_path
 		test_k8s_test_local_uses_kubeconfig_and_server_dry_run
+		(
+			. ./config/project.cfg
+			check_runtime_image_policy "${PROJECT_DOCKERFILE:-Dockerfile}"
+			check_dev_image_policy "${PROJECT_DOCKERFILE:-Dockerfile}"
+			# Simulate an adopter that repurposed both runtime locks.
+			printf "%s='%s'\n" DEV_GO_IMAGE_LOCK "$DEV_BASE_IMAGE_LOCK" \
+				DEV_DISTROLESS_STATIC_IMAGE_LOCK "$DEV_BASE_IMAGE_LOCK" >>config/lockfile.cfg
+			go_dir=$(mktemp -d)
+			create_go_fixture "${go_dir}"
+			cd "${go_dir}"
+			. ./config/lockfile.cfg
+			case "$DEV_GO_IMAGE_LOCK" in golang:*@sha256:*) ;; *) fail 'Go fixture must supply a pinned Go builder' ;; esac
+			case "$DEV_DISTROLESS_STATIC_IMAGE_LOCK" in gcr.io/distroless/static-*:nonroot@sha256:*) ;; *) fail 'Go fixture must supply a pinned static runtime' ;; esac
+			test_runtime_image_policy
+			test_dev_image_policy
+		)
 		exit 0
 	fi
 	make build
@@ -2387,9 +2404,16 @@ template | smoke | _regression)
 	. ./scripts/workflow-policy.sh
 	test_zizmor_rejects_unsafe_workflows
 	GITHUB_TOKEN= make infra APPLY=false INFRA_UPDATE_LOCK=false
-	PROJECT_CFG_FILE=config/project.cfg make k8s >${TMPDIR}/template-k8s.txt
-	[ -f .tmp/k8s/rendered/kc-secure-template.yaml ] || fail 'make k8s should write a rendered Kubernetes manifest'
-	grep -q 'app.kubernetes.io/name: kc-secure-template' .tmp/k8s/rendered/kc-secure-template.yaml || fail 'make k8s should derive the chart app name from PROJECT_NAME by default'
+	# Exercise Helm defaults with a known name without changing the project
+	# config used by the subsequent release builds.
+	cat >"${TMPDIR}/helm.cfg" <<'EOF'
+. ./config/project.cfg
+PROJECT_NAME='helm-fixture'
+PROJECT_IMAGE='helm-fixture:local'
+EOF
+	PROJECT_CFG_FILE="${TMPDIR}/helm.cfg" make k8s >${TMPDIR}/template-k8s.txt
+	[ -f .tmp/k8s/rendered/helm-fixture.yaml ] || fail 'make k8s should write a rendered Kubernetes manifest'
+	grep -q 'app.kubernetes.io/name: helm-fixture' .tmp/k8s/rendered/helm-fixture.yaml || fail 'make k8s should derive the chart app name from PROJECT_NAME by default'
 	find .tmp/k8s/package -maxdepth 1 -type f -name '*.tgz' | grep -q . || fail 'make k8s should package the bundled Helm chart'
 	cat >${TMPDIR}/template-k8s-values.yaml <<'EOF'
 container:
@@ -2397,39 +2421,39 @@ container:
 service:
   port: 80
 EOF
-	PROJECT_CFG_FILE=config/project.cfg K8S_VALUES_FILE=${TMPDIR}/template-k8s-values.yaml make k8s >${TMPDIR}/template-k8s-custom-port.txt
-	grep -q 'containerPort: 8080' .tmp/k8s/rendered/kc-secure-template.yaml || fail 'make k8s should keep the container port independent from the Service port'
-	grep -q 'port: 80' .tmp/k8s/rendered/kc-secure-template.yaml || fail 'make k8s should allow the Service port to differ from the container port'
+	PROJECT_CFG_FILE="${TMPDIR}/helm.cfg" K8S_VALUES_FILE=${TMPDIR}/template-k8s-values.yaml make k8s >${TMPDIR}/template-k8s-custom-port.txt
+	grep -q 'containerPort: 8080' .tmp/k8s/rendered/helm-fixture.yaml || fail 'make k8s should keep the container port independent from the Service port'
+	grep -q 'port: 80' .tmp/k8s/rendered/helm-fixture.yaml || fail 'make k8s should allow the Service port to differ from the container port'
 	external_render_dir=$(mktemp -d)
 	external_package_dir=$(mktemp -d)
 	cat >${TMPDIR}/template-k8s-external-values.yaml <<'EOF'
 container:
   port: 9090
 EOF
-	PROJECT_CFG_FILE=config/project.cfg \
+	PROJECT_CFG_FILE="${TMPDIR}/helm.cfg" \
 		K8S_VALUES_FILE=${TMPDIR}/template-k8s-external-values.yaml \
 		K8S_RENDER_DIR="${external_render_dir}" \
 		K8S_PACKAGE_DIR="${external_package_dir}" \
 		make k8s >${TMPDIR}/template-k8s-external-paths.txt
-	[ -f "${external_render_dir}/kc-secure-template.yaml" ] || fail 'make k8s should write rendered manifests to an external K8S_RENDER_DIR'
-	grep -q 'containerPort: 9090' "${external_render_dir}/kc-secure-template.yaml" || fail 'make k8s should apply an external K8S_VALUES_FILE override'
+	[ -f "${external_render_dir}/helm-fixture.yaml" ] || fail 'make k8s should write rendered manifests to an external K8S_RENDER_DIR'
+	grep -q 'containerPort: 9090' "${external_render_dir}/helm-fixture.yaml" || fail 'make k8s should apply an external K8S_VALUES_FILE override'
 	find "${external_package_dir}" -maxdepth 1 -type f -name '*.tgz' | grep -q . || fail 'make k8s should package charts into an external K8S_PACKAGE_DIR'
 	rm -rf "${external_render_dir}" "${external_package_dir}"
 	sed \
-		-e "s/^PROJECT_NAME='kc-secure-template'/PROJECT_NAME='My_App'/" \
+		-e "s/^PROJECT_NAME='helm-fixture'/PROJECT_NAME='My_App'/" \
 		-e "s#^PROJECT_IMAGE=.*#PROJECT_IMAGE='ghcr.io/example/my-app:local'#" \
-		config/project.cfg >${TMPDIR}/template-k8s-sanitized.cfg
+		"${TMPDIR}/helm.cfg" >${TMPDIR}/template-k8s-sanitized.cfg
 	sh ./scripts/k8s.sh ${TMPDIR}/template-k8s-sanitized.cfg >${TMPDIR}/template-k8s-sanitized.txt
 	[ -f .tmp/k8s/rendered/my-app.yaml ] || fail 'make k8s should sanitize the default release name for non-DNS-safe project names'
 	grep -q 'app.kubernetes.io/instance: my-app' .tmp/k8s/rendered/my-app.yaml || fail 'make k8s should render a DNS-safe default release label for non-DNS-safe project names'
 	grep -q 'app.kubernetes.io/name: my-app' .tmp/k8s/rendered/my-app.yaml || fail 'make k8s should sanitize the default chart app name for non-DNS-safe project names'
 	cat >${TMPDIR}/template-k8s-digest.cfg <<'EOF'
-. ./config/project.cfg
+. "${TMPDIR}/helm.cfg"
 K8S_IMAGE_REPOSITORY='ghcr.io/example/app'
 K8S_IMAGE_TAG='sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
 EOF
 	sh ./scripts/k8s.sh ${TMPDIR}/template-k8s-digest.cfg >${TMPDIR}/template-k8s-digest.txt
-	grep -q 'image: "ghcr.io/example/app@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"' .tmp/k8s/rendered/kc-secure-template.yaml || fail 'make k8s should render digest-pinned images with @sha256 references'
+	grep -q 'image: "ghcr.io/example/app@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"' .tmp/k8s/rendered/helm-fixture.yaml || fail 'make k8s should render digest-pinned images with @sha256 references'
 	cat >config/project.cfg.derived <<'EOF'
 . ./config/project.cfg
 PROJECT_NAME='Derived_App'

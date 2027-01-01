@@ -36,7 +36,14 @@ between local and GitHub Actions behavior.
    Node.js and Python examples, including a sketch runtime stage, are in
    `.agents/skills/repo-adaptation/references/language-guidance.md`; apply them
    in the derived repository, not the template.
-7. Run `make build`, `make test`, and `make scan`.
+7. Run `make update` if image selectors changed and review the new locks.
+   After renaming and switching stacks, run `make build`, `make test`,
+   `TEST_MODE=template make test` and `make scan`. Template mode builds a
+   separate pinned Go example even for Python and Node.js projects.
+   Check `make run` before `make stop`. For short-lived commands, use
+   `docker wait <container>` and `docker logs <container>` with the name
+   printed by `make run`. Check for exit code zero and the expected output.
+   `make logs` only lists running containers.
 8. Review `.github/workflows/` and keep workflows calling `make` targets.
 9. Keep or remove optional `config/k8s/` and `config/infra/` support based on
    whether the derived project will use them.
@@ -95,6 +102,7 @@ agent guidance that described the removed area.
 - After changing `Dockerfile`, `scripts/`, or root targets
   - run `make build`
   - run `make test`
+  - run `TEST_MODE=template make test`
   - run `make scan`
 - After changing GitHub Actions or pinned tool/image selectors
   - run `make scan`
