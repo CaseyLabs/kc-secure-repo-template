@@ -613,14 +613,20 @@ EOF
 		printf '%s\n' "${trivy_line}" | grep -Fq -- ':/scan/image.tar:ro' || fail 'image scan should mount only the tarball, read-only'
 		printf '%s\n' "${trivy_line}" | grep -Fq -- '--ignorefile /scan/.trivyignore' || fail 'image scan should read the reviewed ignore file'
 		assert_trivy_run_hardened "${trivy_line}" 'the Trivy image scan'
-		grep -Fq 'image rm kc-secure-template-vuln-scan:local' docker.log || fail 'scan should remove the scan image afterwards'
+		scan_tag=$(awk '/^save -o / {print $NF}' docker.log)
+		case "$scan_tag" in kc-secure-template-vuln-scan:scan-image.?*) ;; *) fail 'expected an invocation-specific image tag' ;; esac
+		grep -Fxq "image rm $scan_tag" docker.log || fail 'scan should remove the scan image afterwards'
 		[ -z "$(find scan-tmp -name 'scan-image.*')" ] || fail 'scan should delete the image tarball after a passing scan'
 
+		first_tag=$scan_tag
 		# Trivy failing fails the scan and still deletes the tarball.
 		rm -f docker.log
 		if PATH="${workdir}/fake-bin:${PATH}" DOCKER_TMPDIR="${workdir}/scan-tmp" FAKE_TRIVY_IMAGE_FAIL=1 sh ./scripts/scan.sh config/project.cfg.test >${TMPDIR}/template-scan-image-fail.txt 2>&1; then
 			fail 'scan should fail when the image vulnerability scan fails'
 		fi
+		second_tag=$(awk '/^save -o / {print $NF}' docker.log)
+		[ "$first_tag" != "$second_tag" ] || fail 'scan invocations must use different tags'
+		grep -Fxq "image rm $second_tag" docker.log || fail 'cleanup should remove the failed scan image'
 		# The failure must come from Trivy itself, after the tarball was saved.
 		grep -Fq 'save -o ' docker.log || fail 'failing scan should have saved the image tarball'
 		tail -n 2 docker.log | grep -Fq ' image --input ' || fail 'failing scan should stop at the Trivy image scan'
@@ -734,7 +740,7 @@ EOF
 		PATH="${workdir}/fake-bin:${PATH}" DOCKER_TMPDIR="${workdir}/scan-tmp" sh ./scripts/scan.sh config/project.cfg.test >${TMPDIR}/template-scan-dev-blank.txt 2>&1 || fail 'scan should build the dev target without runtime locks'
 		# Both locks are blank by now. A blank lock is omitted, not passed empty: an
 		# empty --build-arg would override an `ARG X=default` and leave a blank FROM.
-		! grep -F -- '-t kc-secure-template-vuln-scan:local' docker.log | tail -n 1 | grep -Fq -- 'RUNTIME_' || fail 'blank locks should be omitted from the dev scan build'
+		! grep -F -- '-t kc-secure-template-vuln-scan:scan-image.' docker.log | tail -n 1 | grep -Fq -- 'RUNTIME_' || fail 'blank locks should be omitted from the dev scan build'
 
 		# The main project image build gets the same pinned RUNTIME_* args, so a
 		# derived PROJECT_BUILD_TARGET never builds from the mutable default tags.
@@ -807,15 +813,47 @@ exit 0
 EOF
 		chmod +x fake-bin/docker
 		sed -e "/^DEV_K8S_HELM_IMAGE=/d" config/project.cfg >config/project.cfg.test
+		# Exercise the unset default even if the project opts in.
+		printf '%s\n' 'unset PROJECT_SCAN_IMAGE_VULNS' >>config/project.cfg.test
 		. ./config/lockfile.cfg
 
-		# Without Git metadata the secret scan falls back to a plain directory scan.
+		# Without Git metadata the secret scan falls back to a plain filesystem
+		# scan: betterleaks v2 calls it `fs` (v1 and gitleaks called it `dir`).
 		PATH="${workdir}/fake-bin:${PATH}" sh ./scripts/scan.sh config/project.cfg.test >${TMPDIR}/template-scan-args.txt
 		secret_line=$(grep -F -- "${DEV_SCAN_BETTERLEAKS_IMAGE_LOCK}" docker.log) || fail 'scan should run the digest-pinned betterleaks image'
-		printf '%s\n' "${secret_line}" | grep -Eq "${DEV_SCAN_BETTERLEAKS_IMAGE_LOCK} dir /repo( |$)" || fail 'scan should use betterleaks dir without Git metadata'
+		printf '%s\n' "${secret_line}" | grep -Eq "${DEV_SCAN_BETTERLEAKS_IMAGE_LOCK} fs /repo( |$)" || fail 'scan should use betterleaks v2 fs without Git metadata'
 		printf '%s\n' "${secret_line}" | grep -Fq -- '--network=none' || fail 'secret scan should run without network access'
 		printf '%s\n' "${secret_line}" | grep -Fq -- ':/repo:ro' || fail 'secret scan should mount the repository read-only'
 		printf '%s\n' "${secret_line}" | grep -Fq -- '--validation' && fail 'secret scan must not validate findings against live APIs'
+		# v2 reads BETTERLEAKS_VALIDATE/BETTERLEAKS_ANALYZE from the environment,
+		# and its -v means --validate, so detection-only is spelled out.
+		printf '%s\n' "${secret_line}" | grep -Fq -- ' --validate=false' || fail 'betterleaks v2 should be told not to validate findings'
+		printf '%s\n' "${secret_line}" | grep -Fq -- ' --analyze=false' || fail 'betterleaks v2 should be told not to analyze findings'
+		# Only look after the image: the docker run options before it use -v for mounts.
+		printf '%s\n' "${secret_line#*"${DEV_SCAN_BETTERLEAKS_IMAGE_LOCK}"}" | grep -Eq -- ' -v( |$)' && fail 'secret scan must not pass -v, which enables validation in betterleaks v2'
+
+		# A derived repository still pinned to betterleaks v1 keeps the v1 command
+		# and flags, which v2 renamed. The version
+		# comes from the reviewed selector.
+		sed -e "s#^DEV_SCAN_BETTERLEAKS_IMAGE=.*#DEV_SCAN_BETTERLEAKS_IMAGE='ghcr.io/betterleaks/betterleaks:v1.10.1'#" config/project.cfg.test >config/project.cfg.v1
+		: >docker.log
+		PATH="${workdir}/fake-bin:${PATH}" sh ./scripts/scan.sh config/project.cfg.v1 >${TMPDIR}/template-scan-args-v1.txt
+		secret_line=$(grep -F -- "${DEV_SCAN_BETTERLEAKS_IMAGE_LOCK}" docker.log) || fail 'scan should run the digest-pinned betterleaks image for a v1 selector'
+		printf '%s\n' "${secret_line}" | grep -Eq "${DEV_SCAN_BETTERLEAKS_IMAGE_LOCK} dir /repo( |$)" || fail 'scan should use betterleaks dir for a v1 selector'
+		printf '%s\n' "${secret_line}" | grep -Fq -- '--validate=' && fail 'scan should not pass v2-only flags to betterleaks v1'
+
+		# betterleaks v2 never loads a repository config file, so a checked-in one
+		# would silently stop applying its custom rules. Refuse instead.
+		printf '%s\n' 'title = "custom"' >.gitleaks.toml
+		: >docker.log
+		if PATH="${workdir}/fake-bin:${PATH}" sh ./scripts/scan.sh config/project.cfg.test >${TMPDIR}/template-scan-args-config.txt 2>&1; then
+			fail 'scan should refuse a repository .gitleaks.toml under betterleaks v2'
+		fi
+		grep -Fq '.gitleaks.toml' ${TMPDIR}/template-scan-args-config.txt || fail 'repository config refusal should name the file'
+		! grep -F -- "${DEV_SCAN_BETTERLEAKS_IMAGE_LOCK}" docker.log | grep -Fq ' /repo' || fail 'scan should refuse a repository config before running betterleaks'
+		rm .gitleaks.toml
+		: >docker.log
+		PATH="${workdir}/fake-bin:${PATH}" sh ./scripts/scan.sh config/project.cfg.test >${TMPDIR}/template-scan-args.txt
 		# The opt-in image vulnerability scan is off by default and silent when off.
 		! grep -Fq 'save ' docker.log || fail 'scan should not save an image when the vulnerability scan is off'
 		! grep -Fq ' image --input ' docker.log || fail 'scan should not run the image vulnerability scan by default'
@@ -873,6 +911,7 @@ EOF
 		: >docker.log
 		PATH="${workdir}/fake-bin:${PATH}" sh ./scripts/scan.sh config/project.cfg.test >${TMPDIR}/template-scan-args-legacy.txt
 		grep -Fq -- "${legacy_image} git /repo" docker.log || fail 'scan should fall back to the legacy DEV_SCAN_GITLEAKS_IMAGE_LOCK'
+		grep -F -- "${legacy_image}" docker.log | grep -Fq -- '--validate=' && fail 'scan should not pass betterleaks v2 flags to gitleaks'
 
 		# An unpinned legacy lock is reported under the variable that is set.
 		sed -e "s#^DEV_SCAN_GITLEAKS_IMAGE_LOCK=.*#DEV_SCAN_GITLEAKS_IMAGE_LOCK='ghcr.io/example/legacy-secret-scanner:v1'#" config/lockfile.cfg >config/lockfile.cfg.new
@@ -973,6 +1012,13 @@ test_image_locks_pinned() {
 		"DEV_BASE_IMAGE_LOCK='debian:trixie-slim@${digest}'" \
 		"DEV_K8S_HELM_IMAGE_LOCK=''" >"${lockfile}"
 	check_image_locks_pinned "${lockfile}" 2>${TMPDIR}/image-locks.txt || fail 'pinned and blank image locks should pass'
+	for assignment in 'tool:latest' '"tool:latest"' "'tool:latest' # comment" "'broken"; do
+		printf 'DEV_EXTRA_IMAGE_LOCK=%s\n' "${assignment}" >"${lockfile}"
+		if check_image_locks_pinned "${lockfile}" 2>"${TMPDIR}/image-locks.txt"; then
+			fail 'noncanonical image locks must not escape validation'
+		fi
+	done
+
 
 	printf '%s\n' \
 		"DEV_BASE_IMAGE_LOCK='debian:trixie-slim@${digest}'" \
@@ -1328,6 +1374,22 @@ EOF
 	rm -rf "${workdir}"
 }
 
+# A derived project can enable image scanning in its shipped config. The
+# scanner fixtures must still exercise the default and opt-in paths separately.
+test_fixtures_with_image_scan_enabled() {
+	enabled_dir=$(mktemp -d)
+	(
+		root_dir=$(pwd)
+		cd "${enabled_dir}"
+		copy_template_fixture "${root_dir}"
+		printf '%s\n' 'PROJECT_SCAN_IMAGE_VULNS=true' >>config/project.cfg
+		sh scripts/test-release.sh
+		test_scan_scanner_arguments
+		test_dist_scanner_arguments
+	)
+	rm -rf "${enabled_dir}"
+}
+
 test_dist_scanner_arguments() {
 	workdir=$(mktemp -d)
 	root_dir=$(pwd)
@@ -1364,6 +1426,9 @@ EOF
 		chmod +x fake-bin/docker
 		. ./config/lockfile.cfg
 
+		# Reset only this disposable copy. The build-target cases below also
+		# need the default so the runtime scan does not require their blank locks.
+		printf '%s\n' 'unset PROJECT_SCAN_IMAGE_VULNS' >>config/project.cfg
 		PATH="${workdir}/fake-bin:${PATH}" sh ./scripts/dist.sh config/project.cfg >${TMPDIR}/template-dist-args.txt
 		# The release command writes dist/, so only it keeps a writable checkout.
 		grep -F -- 'scripts/template.sh release' docker.log | grep -Fq -- ':/workspace ' || fail 'release command should mount the repository read-write'
@@ -1418,7 +1483,9 @@ EOF
 		grep -Fq -- '- `dist/image-vuln-report.txt`' dist/SECURITY-ANALYSIS.md || fail 'the image report should be listed as a release asset'
 		grep -Fq -- "- Image vulnerability scan: \`dist/image-vuln-report.txt\`, target \`runtime\`, Trivy \`${DEV_SCAN_TRIVY_IMAGE_LOCK}\`, severity \`HIGH,CRITICAL\`, outcome \`passed\`." dist/SECURITY-ANALYSIS.md || fail 'SECURITY-ANALYSIS.md should record the image scan target, Trivy image, threshold and outcome'
 		grep -Fq 'fake trivy image report' dist/SECURITY-ANALYSIS.md || fail 'SECURITY-ANALYSIS.md should include the image report'
-		grep -Fq 'image rm kc-secure-template-vuln-scan:local' docker.log || fail 'dist should remove the scan image afterwards'
+		scan_tag=$(awk '/^save -o / {print $NF}' docker.log)
+		case "$scan_tag" in kc-secure-template-vuln-scan:scan-image.?*) ;; *) fail 'expected an invocation-specific image tag' ;; esac
+		grep -Fxq "image rm $scan_tag" docker.log || fail 'dist should remove the scan image afterwards'
 		[ -z "$(find scan-tmp -name 'scan-image.*')" ] || fail 'dist should delete the image tarball after a passing scan'
 
 		# A finding fails make dist, before any release evidence is written, and
@@ -1429,7 +1496,9 @@ EOF
 		fi
 		grep -Fq 'image vulnerability scan failed' dist.txt || fail 'dist should say the image scan failed'
 		[ ! -e dist/SECURITY-ANALYSIS.md ] || fail 'a failed image scan should leave no release evidence'
-		grep -Fq 'image rm kc-secure-template-vuln-scan:local' docker.log || fail 'dist should remove the scan image after a failed scan'
+		scan_tag=$(awk '/^save -o / {print $NF}' docker.log)
+		case "$scan_tag" in kc-secure-template-vuln-scan:scan-image.?*) ;; *) fail 'expected an invocation-specific image tag' ;; esac
+		grep -Fxq "image rm $scan_tag" docker.log || fail 'dist should remove the scan image after a failed scan'
 		[ -z "$(find scan-tmp -name 'scan-image.*')" ] || fail 'dist should delete the image tarball after a failed scan'
 
 		# Unknown toggle values are rejected before any docker call.
@@ -2205,6 +2274,7 @@ template | smoke | _regression)
 		test_scan_image_vulns
 		test_scan_cleanup_and_build_args
 		test_dist_scanner_arguments
+		test_fixtures_with_image_scan_enabled
 		test_workflow_command_overrides
 		test_k8s_shell_inputs_are_not_executed
 		test_k8s_render_file_scan_path
