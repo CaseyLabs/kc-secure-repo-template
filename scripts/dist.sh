@@ -63,32 +63,9 @@ docker_tmpdir=${DOCKER_TMPDIR:-$(pwd)/.cache/docker-tmp}
 mkdir -p "${docker_home_source}" "${docker_tmpdir}"
 
 printf '\n==> Build project image\n'
-# GitHub Actions can opt into Buildx cache export/import without changing local defaults.
-if [ -n "${DOCKER_BUILD_EXTRA_ARGS:-}" ]; then
-	# shellcheck disable=SC2086
-	docker buildx build --load \
-		${DOCKER_BUILD_EXTRA_ARGS} \
-		--build-arg DEV_BASE_IMAGE="${DEV_BASE_IMAGE_LOCK:-${DEV_BASE_IMAGE}}" \
-		--build-arg DEV_PACKAGE_SNAPSHOT="${DEV_PACKAGE_SNAPSHOT_LOCK}" \
-		--build-arg DEBIAN_APT_SNAPSHOT="${DEV_PACKAGE_SNAPSHOT_LOCK}" \
-		${DEV_GO_IMAGE_LOCK:+--build-arg RUNTIME_BUILD_IMAGE=${DEV_GO_IMAGE_LOCK}} \
-		${DEV_DISTROLESS_STATIC_IMAGE_LOCK:+--build-arg RUNTIME_BASE_IMAGE=${DEV_DISTROLESS_STATIC_IMAGE_LOCK}} \
-		--target "${project_build_target}" \
-		-f "${project_dockerfile}" \
-		-t "${project_image}" .
-else
-	# Build the main project image that knows how to create the release artifact.
-	# shellcheck disable=SC2086
-	docker build \
-		--build-arg DEV_BASE_IMAGE="${DEV_BASE_IMAGE_LOCK:-${DEV_BASE_IMAGE}}" \
-		--build-arg DEV_PACKAGE_SNAPSHOT="${DEV_PACKAGE_SNAPSHOT_LOCK}" \
-		--build-arg DEBIAN_APT_SNAPSHOT="${DEV_PACKAGE_SNAPSHOT_LOCK}" \
-		${DEV_GO_IMAGE_LOCK:+--build-arg RUNTIME_BUILD_IMAGE=${DEV_GO_IMAGE_LOCK}} \
-		${DEV_DISTROLESS_STATIC_IMAGE_LOCK:+--build-arg RUNTIME_BASE_IMAGE=${DEV_DISTROLESS_STATIC_IMAGE_LOCK}} \
-		--target "${project_build_target}" \
-		-f "${project_dockerfile}" \
-		-t "${project_image}" .
-fi
+# Build the main project image that knows how to create the release artifact,
+# with the same pinned args as make scan (see build_project_image).
+build_project_image "${project_dockerfile}" "${project_build_target}" "${project_image}"
 
 printf '\n==> Run release command\n'
 # Delegate the archive creation logic to the template helper script inside the container.
