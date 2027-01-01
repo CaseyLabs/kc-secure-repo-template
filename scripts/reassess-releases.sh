@@ -14,6 +14,28 @@ failed=false
 scanner_tmp=$(mktemp -d)
 trap 'rm -rf "${scanner_tmp}"' EXIT
 trap 'exit 1' HUP INT TERM
+
+# A missing asset alone cannot distinguish a legacy release from lost evidence.
+# Read the whole manifest, including entries after SPDX. Return only a digest,
+# never a downloaded path for the host to open.
+legacy_spdx_digest() {
+	gh release download "$1" --repo "$repo" --pattern SHA256SUMS --dir "$release_dir" --clobber >&2 || return 1
+	awk '
+		length($1) != 64 || $0 !~ /^[0-9a-f]+ [ *][^[:space:][:cntrl:]]+$/ { invalid = 1; exit }
+		{
+			# Strip the optional binary marker and directory prefix.
+			name = substr($0, 67)
+			sub(/^.*\//, "", name)
+			if (name == "template.cdx.json") { invalid = 1; exit }
+			if (name == "template.spdx.json") { digest = $1; count++ }
+		}
+		END {
+			if (invalid || count != 1) exit 1
+			print digest
+		}
+	' "$release_dir/SHA256SUMS"
+}
+
 # The release list is read-only; findings are retained in this workflow's
 # artifact and require human triage before any quarantine or replacement.
 if ! gh release list --repo "${repo}" --limit 100 --json tagName,isDraft,isPrerelease,publishedAt >"${scanner_tmp}/releases.json"; then
@@ -36,9 +58,14 @@ while IFS= read -r tag; do
 	if ! gh release view "$tag" --repo "$repo" --json assets >"$scanner_tmp/assets.json" ||
 		! sbom=$(jq -er '[.assets[].name] |
 			if index("template.cdx.json") then "template.cdx.json"
-			elif index("template.spdx.json") then "template.spdx.json"
+			elif index("template.spdx.json") and index("SHA256SUMS") then "template.spdx.json"
 			else error("missing retained SBOM") end' "$scanner_tmp/assets.json"); then
-		printf 'cannot select retained SBOM for %s\n' "$tag" >&2
+		printf 'cannot select retained SBOM for %s; need CycloneDX or SPDX with SHA256SUMS\n' "$tag" >&2
+		failed=true
+		continue
+	fi
+	if [ "$sbom" = template.spdx.json ] && ! digest=$(legacy_spdx_digest "$tag"); then
+		printf 'cannot confirm legacy SPDX fallback for %s; check SHA256SUMS for missing CycloneDX evidence\n' "$tag" >&2
 		failed=true
 		continue
 	fi
@@ -48,6 +75,11 @@ while IFS= read -r tag; do
 		continue
 	fi
 	if [ "$sbom" = template.spdx.json ]; then
+		if ! printf '%s  %s\n' "$digest" "$release_dir/$sbom" | sha256sum -c - >/dev/null; then
+			printf 'SPDX checksum verification failed for %s\n' "$tag" >&2
+			failed=true
+			continue
+		fi
 		printf 'warning: %s has no CycloneDX SBOM; scanning its SPDX SBOM, which cannot match GitHub Action advisories\n' "$tag" >&2
 	fi
 	# The scanner runs nonroot, so give its database and scratch files a

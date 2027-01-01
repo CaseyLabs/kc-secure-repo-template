@@ -159,7 +159,9 @@ case "$1 $2" in
 	case "${FAIL_STAGE:-}:$3" in
 	metadata:v2.0.0) exit 1 ;;
 	missing:v2.0.0) echo '{"assets":[]}' ;;
-	*:v1.0.0) echo '{"assets":[{"name":"template.spdx.json"}]}' ;;
+	no-manifest:v2.0.0) echo '{"assets":[{"name":"template.spdx.json"}]}' ;;
+	lost-cdx:* | binary-cdx:* | sums-error:* | malformed:* | duplicate:* | unlisted:* | mismatch:* | *:v1.0.0)
+		echo '{"assets":[{"name":"SHA256SUMS"},{"name":"template.spdx.json"}]}' ;;
 	*) echo '{"assets":[{"name":"template.cdx.json"},{"name":"template.spdx.json"}]}' ;;
 	esac
 	;;
@@ -174,6 +176,29 @@ case "$1 $2" in
 		shift
 	done
 	[ "${FAIL_STAGE:-}" = download ] && [ "$pattern" = template.cdx.json ] && exit 1
+	if [ "$pattern" = SHA256SUMS ]; then
+		echo 'Downloaded SHA256SUMS'
+		stage=${FAIL_STAGE:-}
+		[ "$tag" = v1.0.0 ] && stage=legacy
+		# The mock SBOM is empty. Use the release generator's dist/ paths.
+		digest=$(sha256sum </dev/null)
+		digest=${digest%% *}
+		case "$stage" in
+		sums-error | no-manifest) exit 1 ;;
+		unlisted) printf '%s  dist/grype-report.txt\n' "$digest" ;;
+		mismatch) printf '%064d  dist/template.spdx.json\n' 0 ;;
+		*)
+			printf '%s  dist/template.spdx.json\n' "$digest"
+			case "$stage" in
+			lost-cdx) printf '%s  dist/template.cdx.json\n' "$digest" ;;
+			binary-cdx) printf '%s *template.cdx.json\n' "$digest" ;;
+			duplicate) printf '%s  template.spdx.json\n' "$digest" ;;
+			malformed) echo 'broken checksum' ;;
+			esac
+			;;
+		esac >"$dir/$pattern"
+		exit 0
+	fi
 	# v1.0.0 predates the CycloneDX SBOM.
 	[ "${tag}" = v1.0.0 ] && [ "${pattern}" = template.cdx.json ] && exit 1
 	: >"${dir}/${pattern}"
@@ -194,8 +219,9 @@ grep -Fq 'sbom:/evidence/template.cdx.json' "${test_dir}/docker.log" || fail 're
 grep -Fq 'sbom:/evidence/template.spdx.json' "${test_dir}/docker.log" || fail 'reassessment should fall back to the SPDX SBOM for older releases'
 [ "$(grep -c 'sbom:' "${test_dir}/docker.log")" -eq 2 ] || fail 'reassessment should scan exactly one SBOM per release'
 grep -Fq 'v1.0.0 has no CycloneDX SBOM' "${test_dir}/reassess-sbom-stderr" || fail 'the SPDX fallback should warn that GitHub Action advisories are not matched'
+! grep -Fq 'improperly formatted' "${test_dir}/reassess-sbom-stderr" || fail 'download output must not enter the checksum input'
 ! grep -Fq 'v2.0.0 has no CycloneDX SBOM' "${test_dir}/reassess-sbom-stderr" || fail 'a release with a CycloneDX SBOM should not warn'
-for stage in metadata missing download; do
+for stage in metadata missing download lost-cdx binary-cdx no-manifest sums-error malformed duplicate unlisted mismatch; do
 	: >"${test_dir}/docker.log"
 	if PATH="${test_dir}/bin:${PATH}" GITHUB_REPOSITORY=example/repo GH_TOKEN=test-token DOCKER_LOG="${test_dir}/docker.log" \
 		FAIL_STAGE="$stage" REASSESS_OUTPUT_DIR="${test_dir}/reassessment-sboms" \
