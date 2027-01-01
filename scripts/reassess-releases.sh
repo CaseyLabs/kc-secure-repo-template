@@ -2,13 +2,14 @@
 # Read-only reassessment of the three newest published, stable releases.
 set -eu
 . ./config/project.cfg
+. ./scripts/workflow-policy.sh
 repo=${GITHUB_REPOSITORY:-}
 [ -n "${repo}" ] || { printf 'GITHUB_REPOSITORY is required\n' >&2; exit 1; }
 [ -n "${GH_TOKEN:-}" ] || { printf 'GH_TOKEN with contents:read is required\n' >&2; exit 1; }
 output_dir=${REASSESS_OUTPUT_DIR:-.tmp/reassessment}
 mkdir -p "${output_dir}"
 image=${DEV_SCAN_GRYPE_IMAGE_LOCK}
-case "${image}" in *@sha256:*) ;; *) printf 'Grype image must be digest pinned\n' >&2; exit 1 ;; esac
+require_pinned_lock DEV_SCAN_GRYPE_IMAGE_LOCK "${image}" 'reassess published releases'
 failed=false
 scanner_tmp=$(mktemp -d)
 trap 'rm -rf "${scanner_tmp}"' EXIT

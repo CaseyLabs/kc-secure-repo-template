@@ -128,13 +128,7 @@ rm -f "${release_dir}/SECURITY-ANALYSIS.md" "${release_dir}/SHA256SUMS" "${relea
 # Docker home and tmp mounts.
 if [ "${enable_sbom}" = 'true' ]; then
 	syft_image=${DEV_SCAN_SYFT_IMAGE_LOCK}
-	case "${syft_image}" in
-	*@sha256:*) ;;
-	*)
-		printf 'DEV_SCAN_SYFT_IMAGE_LOCK must be pinned by digest\n' >&2
-		exit 1
-		;;
-	esac
+	require_pinned_lock DEV_SCAN_SYFT_IMAGE_LOCK "${syft_image}" 'run syft'
 	source_path="/workspace/${release_target}"
 	[ -d "${release_target}" ] && source_path="dir:${source_path}"
 	docker run --rm --user "${docker_uid}:${docker_gid}" \
@@ -155,13 +149,7 @@ fi
 # Run vulnerability scanning only when enabled and after the SBOM exists.
 if [ "${enable_grype}" = 'true' ]; then
 	grype_image=${DEV_SCAN_GRYPE_IMAGE_LOCK}
-	case "${grype_image}" in
-	*@sha256:*) ;;
-	*)
-		printf 'DEV_SCAN_GRYPE_IMAGE_LOCK must be pinned by digest\n' >&2
-		exit 1
-		;;
-	esac
+	require_pinned_lock DEV_SCAN_GRYPE_IMAGE_LOCK "${grype_image}" 'run grype'
 	docker run --rm --user "${docker_uid}:${docker_gid}" \
 		--cap-drop=ALL \
 		--security-opt=no-new-privileges:true \

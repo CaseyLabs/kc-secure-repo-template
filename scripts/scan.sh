@@ -87,6 +87,9 @@ trap 'exit 143' TERM
 . ./scripts/commit-policy.sh
 . ./scripts/agent-policy.sh
 require_buildkit "make scan"
+printf '\n==> Check image locks\n'
+# Every image lock must be digest-pinned, including tools no scan step runs.
+check_image_locks_pinned config/lockfile.cfg
 # Check the runtime locks for every target this scan builds before any build
 # starts, so an unpinned lock fails fast (see require_runtime_locks).
 require_runtime_locks "${project_build_target}" "build the ${project_build_target} image in make scan"
@@ -191,17 +194,11 @@ else
 	secret_scan_lock_name=DEV_SCAN_GITLEAKS_IMAGE_LOCK
 	secret_scan_image=${DEV_SCAN_GITLEAKS_IMAGE_LOCK}
 fi
-case "${secret_scan_image}" in
-*@sha256:*) ;;
-*)
-	printf '%s must be pinned by digest\n' "${secret_scan_lock_name}" >&2
-	exit 1
-	;;
-esac
+require_pinned_lock "${secret_scan_lock_name}" "${secret_scan_image}" 'run the secret scan'
 
 # Betterleaks v2 renamed the non-Git scan from `dir` to `fs` and turned `-v` into
-# --validate. gitleaks and betterleaks v1 keep the old command line. ghcr.io
-# locks carry no tag, so read the major version from the reviewed selector.
+# --validate. gitleaks and betterleaks v1 keep the old command line. Read the
+# major version from the reviewed selector, which `make update` resolves the lock from.
 secret_scan_cli=v2
 if [ "${secret_scan_lock_name}" = DEV_SCAN_GITLEAKS_IMAGE_LOCK ]; then
 	secret_scan_cli=v1
@@ -280,13 +277,7 @@ rm -f "${actionlint_config}"
 [ "${actionlint_status}" -eq 0 ] || exit "${actionlint_status}"
 
 zizmor_scan_image=${DEV_SCAN_ZIZMOR_IMAGE_LOCK}
-case "${zizmor_scan_image}" in
-*@sha256:*) ;;
-*)
-	printf 'DEV_SCAN_ZIZMOR_IMAGE_LOCK must be pinned by digest\n' >&2
-	exit 1
-	;;
-esac
+require_pinned_lock DEV_SCAN_ZIZMOR_IMAGE_LOCK "${zizmor_scan_image}" 'run zizmor'
 
 printf '\n==> Run GitHub Actions security scan\n'
 # zizmor complements actionlint by checking workflow security footguns without
@@ -295,13 +286,7 @@ printf '\n==> Run GitHub Actions security scan\n'
 run_workflow_security_scan "${zizmor_scan_image}" "$(pwd)"
 
 trivy_scan_image=${DEV_SCAN_TRIVY_IMAGE_LOCK}
-case "${trivy_scan_image}" in
-*@sha256:*) ;;
-*)
-	printf 'DEV_SCAN_TRIVY_IMAGE_LOCK must be pinned by digest\n' >&2
-	exit 1
-	;;
-esac
+require_pinned_lock DEV_SCAN_TRIVY_IMAGE_LOCK "${trivy_scan_image}" 'run trivy'
 
 printf '\n==> Run misconfiguration scan\n'
 # Trivy complements the other scanners by checking Dockerfile and Terraform

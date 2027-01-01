@@ -52,6 +52,8 @@ call instead of adding many new root targets.
 
 - `make scan`: runs template security scans, workflow policy checks, AI agent
   setup checks, and the commit attribution check.
+  - Fails first if any non-empty `*_IMAGE_LOCK` in `config/lockfile.cfg` is not
+    digest-pinned, including locks for tools the scan does not run.
 - `make update`: resolves reviewed image selectors into digest locks and syncs
   related generated references.
 - `make renovate`: runs self-hosted Renovate when enabled.
