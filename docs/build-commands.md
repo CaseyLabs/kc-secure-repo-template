@@ -52,6 +52,8 @@ call instead of adding many new root targets.
 
 - `make scan`: runs template security scans, workflow policy checks, AI agent
   setup checks, and the commit attribution check.
+  - Fails first if any non-empty `*_IMAGE_LOCK` in `config/lockfile.cfg` is not
+    digest-pinned, including locks for tools the scan does not run.
 - `make update`: resolves reviewed image selectors into digest locks and syncs
   related generated references.
 - `make renovate`: runs self-hosted Renovate when enabled.
@@ -163,4 +165,8 @@ workflow runs a different implementation.
 - Unlike the other scanners, this one needs network access for Trivy's vulnerability database, so Trivy gets only the read-only tarball.
 - Values other than `true` or `false` fail the scan.
 - Keep the target on a shipped-image stage; the dev image carries toolchains on purpose.
-- `make dist` does not record this scan in its release evidence yet.
+- `make dist` runs the same scan when enabled and records it as release evidence:
+  - writes the Trivy output to `dist/image-vuln-report.txt` and lists it in `dist/SHA256SUMS`
+  - `dist/SECURITY-ANALYSIS.md` names the target, the pinned Trivy image, the severity threshold, and the outcome
+  - a HIGH or CRITICAL finding fails `make dist` before any evidence is written
+  - with the scan off, the release evidence is unchanged
