@@ -207,3 +207,9 @@ variable "ruleset_enforcement" {
     error_message = "ruleset_enforcement must be disabled, active, or evaluate."
   }
 }
+
+variable "ruleset_admin_bypass" {
+  description = "Let repository administrators always bypass the default-branch and release-tag rulesets. Off by default so the rules apply to everyone."
+  type        = bool
+  default     = false
+}
