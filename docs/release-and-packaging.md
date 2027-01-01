@@ -4,6 +4,9 @@
 `dist/`. The release workflow calls the same target after repeating tests and
 security scans on the tagged commit.
 
+See [v1.12.0 release notes and migration guidance](v1.12.0.md) for upgrades
+from v1.11.1.
+
 ## What Ships
 
 `scripts/template.sh files` is the release file manifest. Directories in that
@@ -102,7 +105,8 @@ Before publishing, the workflow:
 - creates a GitHub Release only when one does not already exist for the tag
 
 The GitHub Release attaches the built archive, both checksum files, security
-summary, template manifest, and the enabled SBOM and Grype report. Download all
+summary and template manifest, plus both SBOMs, the Grype report and the image
+scan report when their respective controls are enabled. Download all
 assets into `dist/`, then verify them:
 
 ```sh
